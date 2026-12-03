@@ -13,3 +13,4 @@
 [2026-12-03 18:31] [telegram-bot] Fixed restart via pnpm, token retry, per-session event routing and progress coalescing for parallel workspaces.
 [2026-12-03 18:42] [telegram-bot] Fixed client bundle CJS wrapper (exports is not defined), added top Configure action and row settings page; verified in headless Web UI.
 [2026-12-03 18:58] [docs] README.md переведён на английский, добавлен README.ru.md; созданы .gitignore и LICENSE, архив 0.2.0 пересобран; проверка на токен/ID чистая.
+[2026-12-03 19:26] [release] Опубликован @shliamb/dsh-telegram-bot@0.2.1 в npm; профиль web переключён с link на registry, UI и настройки проверены; для загрузки npm-копии нужен рестарт Host.
