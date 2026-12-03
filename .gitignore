@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Local runtime state and secrets
+.env
+.env.*
+!.env.example
+.dsh/
+storages/
+*.log
+logs/
+
+# Build caches
+*.tsbuildinfo
+coverage/
+
+# Editors and OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Local scratch files
+*.local
+tmp/

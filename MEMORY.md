@@ -1,0 +1,168 @@
+# MEMORY.md — Atlas
+
+## Обзор
+
+`dsh-telegram-bot` — внешний бандл-плагин DeepSeek Harness для работы с агентом из Telegram. MVP: rich Markdown/HTML с fallback, выбор пространства и сессии, одно progress-сообщение, баланс (2 знака) и звук в меню, сжатие через preset-команду `/compact`, подтверждение стопа, `/admin` с логами и перезапуском Harness, подтверждения/вопросы кнопками, Web-страница настроек (токен + ID админа), ru/en по языку Telegram.
+
+## Модули
+
+- [Плагин](src/SPEC.md) — точка входа, конфиг, lifecycle.
+- [Telegram UI](src/telegram/SPEC.md) — polling, меню, progress, i18n.
+- [Bridge](src/bridge/SPEC.md) — пространства/сессии/агент, события, сжатие.
+- [State](src/state/SPEC.md) — привязки чатов в storageDomain.
+- [DSH facade](src/dsh/SPEC.md) — узкий слой над Host-сервисами.
+- [Logging](src/logging/SPEC.md) — файловый лог ошибок, ротация, `/logs`.
+- [UX contract](docs/telegram-ux/SPEC.md) — экраны и тексты.
+
+- [Client settings](src/client/SPEC.md) — браузерная страница настроек: токен через credentials, ID админа в конфиге
+
+## Логические цепочки (Scenarios)
+
+### Установка и первый запуск
+
+Пользователь ставит бандл в профиль `web`, открывает «Плагины → dsh-telegram-bot → Настроить» и вводит токен бота и свой Telegram ID. Токен уходит в credentials, ID — в конфиг.
+
+**Шаги:** `pnpm build` (Плагин -> [SPEC](src/SPEC.md)) -> `dsh plugin add` -> рестарт `dsh web` -> настройки плагина (Client settings -> [SPEC](src/client/SPEC.md)) -> сохранение перезапускает polling -> бот шлёт админу «Harness на связи» -> `/start` показывает меню (Telegram UI -> [SPEC](src/telegram/SPEC.md)).
+
+### Выбор рабочего пространства
+
+Пользователь открывает список пространств и выбирает одно.
+
+**Шаги:** `/start` или `/menu` -> «Пространства» (Telegram UI -> [SPEC](src/telegram/SPEC.md)) -> список из `workspaceRegistry` (Bridge -> [SPEC](src/bridge/SPEC.md)) -> привязка чата сохраняется (State -> [SPEC](src/state/SPEC.md)). Если сессий нет — создаётся при первом сообщении.
+
+### Текст в Harness
+
+Пользователь пишет текст; он становится сообщением агента в выбранной сессии.
+
+**Шаги:** текст -> allowlist -> активная привязка -> `sessionController.prompt` с `requestId` (Bridge -> [SPEC](src/bridge/SPEC.md)) -> агент выполняет ход -> события хода приходят в подписку.
+
+### Прогресс и финал
+
+Пользователь видит, что бот не завис, но не видит bash-вывод.
+
+**Шаги:** `turn/start` -> одно progress-сообщение `💭 думает` -> `tool/call` -> `🔧 bash: <короткая команда>` -> `✍️ пишет` -> финальный текст отдельным сообщением, разбитый по лимиту; progress становится `✅` (Telegram UI -> [SPEC](src/telegram/SPEC.md)).
+
+### Завершение в другом пространстве
+
+Работа закончилась в сессии, которая сейчас не открыта.
+
+**Шаги:** `turn/end` (Bridge -> [SPEC](src/bridge/SPEC.md)) -> фильтр subagent -> одно уведомление `✅ Работа завершена` с кнопкой «Открыть» (Telegram UI -> [SPEC](src/telegram/SPEC.md)) -> кнопка меняет активную привязку (State -> [SPEC](src/state/SPEC.md)).
+
+### Сжатие истории
+
+Пользователь видит процент контекста и при необходимости сжимает историю.
+
+**Шаги:** `/menu` -> «Сжать — N%» -> подтверждение -> `commands.execute(agent, '/compact')` (Bridge -> [SPEC](src/bridge/SPEC.md)) -> preset-scoped обработчик `command-compact` вызывает `compaction.compactNow` -> локализованный результат и новый процент (Telegram UI -> [SPEC](src/telegram/SPEC.md)). Если агент занят — понятный отказ.
+
+### Язык интерфейса
+
+Меню и статусы идут на языке Telegram.
+
+**Шаги:** update -> `ctx.from.language_code` -> `ru*` → русский, иначе английский (Telegram UI -> [SPEC](src/telegram/SPEC.md), UX contract -> [SPEC](docs/telegram-ux/SPEC.md)). Стартовое приветствие — локаль из привязки админа или `ru`.
+
+### Рестарт
+
+После перезапуска Host бот снова на связи, привязки сохранены.
+
+**Шаги:** загрузка плагина (Плагин -> [SPEC](src/SPEC.md)) -> `storageDomain` открывает `telegram_bridge` (State -> [SPEC](src/state/SPEC.md)) -> long polling -> активное пространство/сессия восстановлены.
+
+### Перезапуск из Telegram
+
+Пользователь далеко и хочет перезапустить Harness с телефона.
+
+**Шаги:** `/admin` -> «Перезапустить Harness» -> подтверждение -> `restartHarness` (Плагин -> [SPEC](src/SPEC.md)) -> фоновый `pnpm dsh web --no-open`, лог `harness-restart.log` -> бот возвращается и шлёт «Harness на связи» (Telegram UI -> [SPEC](src/telegram/SPEC.md)). Web-страницу после рестарта нужно обновить.
+
+### Диагностика ошибок
+
+Ошибка бота или Telegram не теряется и не требует пересказа пользователем.
+
+**Шаги:** ошибка -> `src/logging` пишет JSONL в `$DSH_HOME/logs/telegram-bot.log` и дублирует в `ctx.logger` (Logging -> [SPEC](src/logging/SPEC.md)) -> `/admin` -> «Логи» отдаёт хвост документом (Telegram UI -> [SPEC](src/telegram/SPEC.md)) -> агент может прочитать файл напрямую.
+
+### Выбор сессии (ветки)
+
+В пространстве может быть несколько сессий; бот показывает их список.
+
+**Шаги:** выбрал пространство -> `sessionController.list` (Bridge -> [SPEC](src/bridge/SPEC.md)) -> если сессий несколько, inline-picker `🟢/⚪` (Telegram UI -> [SPEC](src/telegram/SPEC.md)) -> выбрал сессию -> `activeSessionId` сохранён (State -> [SPEC](src/state/SPEC.md)). Если сессия одна — выбирается автоматически; если ноль — создаётся при первом тексте. Текст до выбора ждёт в `pendingPrompt`.
+
+### Баланс, звук и rich-меню
+
+Пользователь открывает меню и видит баланс, контекст и цветные кнопки.
+
+**Шаги:** `/start` -> `accountController.getBalance` + `tokenMeter.contextPressure` (Bridge -> [SPEC](src/bridge/SPEC.md)) -> rich-сообщение с H1-балансом (2 знака) и кнопками (Telegram UI -> [SPEC](src/telegram/SPEC.md)). Кнопка звука меняет `ChatBinding.sound` (State -> [SPEC](src/state/SPEC.md)); при выключении ответы и progress идут с `disable_notification`.
+
+### Подтверждение инструмента / вопрос агента
+
+Агент просит подтверждение или задаёт варианты.
+
+**Шаги:** `approval/request` или `user-questions/request` -> проверка привязки сессии (Bridge -> [SPEC](src/bridge/SPEC.md)) -> rich-сообщение с кнопками (Telegram UI -> [SPEC](src/telegram/SPEC.md)) -> ответ возвращает `allowed-once`/`rejected` или выбранный вариант; таймаут 10 минут. Multi-select/free-text делегируются Web.
+
+### Настройка из Web
+
+Пользователь открывает «Плагины → dsh-telegram-bot → Настроить» и вводит токен и Telegram ID.
+
+**Шаги:** `credentials.describe` (только статус) -> токен `credentials.set` -> `configForm.set('adminUserId')` (Client settings -> [SPEC](src/client/SPEC.md)) -> Host получает `credentials/reference-updated`/`settings/document-updated` -> `start()` перечитывает volatile-конфиг -> polling поднимается (Плагин -> [SPEC](src/SPEC.md)).
+
+### Параллельные задачи в разных пространствах
+
+Пользователь запускает задачу в одном пространстве, переключается в другое и запускает ещё одну.
+
+**Шаги:** `prompt` -> `runtime.sessionChats.set(sessionId, chatId)` (Bridge -> [SPEC](src/bridge/SPEC.md)) -> переключение меняет только активную привязку -> события старой сессии всё равно находят чат через `sessionChats` -> свой progress по `sessionId` продолжает редактироваться, финал приходит отдельным сообщением (Telegram UI -> [SPEC](src/telegram/SPEC.md)). Последняя стадия не теряется: throttle откладывает её в `pendingText`.
+
+## Roadmap
+
+- [x] **Phase 0 — каркас.** Пакет и `cordis.patch.yml`, сборка, установка в `web`, `/start` и список пространств.
+- [x] **Phase 0.1 — логи.** Файловый лог `$DSH_HOME/logs/telegram-bot.log`, ротация, `/logs`.
+- [x] **Phase 1.1 — текст и progress.** Inline-выбор пространства, текст в сессию, одно редактируемое progress-сообщение, финальный текст, привязки в storageDomain.
+- [x] **Phase 1.2 — сессии.** Выбор ветки/сессии в пространстве, `/new`, `pendingPrompt`, названия из `projections.title`.
+- [x] **Phase 1.3 — rich UI и управление.** Rich Markdown/HTML с fallback, H1-баланс, цветные кнопки, звук on/off, сжатие с процентом, `/stop`, `/status`, предупреждение о низком балансе.
+- [x] **Phase 2.1 — подтверждения и вопросы.** Approval/request и user-questions/request кнопками, таймаут 10 минут.
+- [x] **Phase 2.3 — упрощение и админка.** В нижнем меню только `/start`; скрытые команды; стоп с подтверждением; `/admin` с логами и перезапуском; приветствие при старте; баланс до 2 знаков; сжатие через preset-команду `/compact`; исправлен `valueSchema` привязок.
+- [x] **Phase 3.1 — страница настроек.** Клиентская вкладка «Настроить»: токен в credentials (write-only) и ID админа в volatile-конфиге; автоперезапуск polling по событиям.
+- [x] **Phase 3.2a — документация и архив.** README.md на английском + README.ru.md, `LICENSE`, `.gitignore`, готовый `dist/dsh-telegram-bot-0.2.0.tgz`; проверено отсутствие токена/ID в репозитории.
+- [ ] **Phase 2.2 — остатки интерактива.** `/history`, reply-маршрутизация, уведомления о завершении в других сессиях.
+- [ ] **Phase 3.2b — публикация.** npm-пакет и каталог плагинов.
+
+## Ограничения (Rules)
+
+- Только профиль `web`, только внешний бандл. Исходники DSH не менять.
+- Node/TypeScript + grammY. `aiogram` не использовать: это Python.
+- Никаких runtime-импортов `@deepseek-ai/dsh-*`; только type-only/локальные типы.
+- Allowlist на message/callback, только private chat; админ — `adminUserId` из allowlist.
+- Чувствительные данные не фильтровать (решение пользователя), но токен и содержимое сообщений не логировать.
+- Без typing-индикатора: прогресс показывается редактированием одного сообщения.
+- Финальный текст не стримить; отправлять целиком, делить по лимиту Telegram.
+- Одно progress-сообщение на ход; только основные уведомления, без потока «готово» на каждый шаг.
+- Rich-вывод: Markdown → rich HTML → plain text; таблицы, заголовки, списки, details — если поддерживает Bot API.
+- Нижнее меню: только `/start`; `/admin` — chat-scope только для админа; остальные команды скрыты.
+- Главное меню: H1 с балансом (2 знака), пространство/сессия/контекст, цветные rich-кнопки; «Стоп» с подтверждением.
+- Звук — глобальный на чат (`ChatBinding.sound`), без мутов на отдельные пространства.
+- Баланс: показывать в меню; после `turn/end` предупреждать, если USD ≤ `lowBalanceUsd` (не чаще 1 раза в 6 ч); везде 2 знака после запятой.
+- Сжатие: только idle; вызывать preset-команду `/compact` через `commands`, не искать `compaction` в корне.
+- Привязки: домен `telegram_bridge`, таблица `chats`, ключ `valueSchema` (не `schema`).
+- Перезапуск из Telegram: только админ, только после подтверждения, фоновый re-exec; лог `harness-restart.log`.
+- Приветствие «Harness на связи» — при свежем старте процесса (uptime < 180 с), не при HMR.
+- Подтверждения и вопросы: кнопками в Telegram, таймаут 10 минут; неподдерживаемые вопросы — в Web.
+- Не делать голосовые/файлы: Telegram сам транскрибирует голос; прокси/публикацию не трогать.
+- Host должен быть включён; один токен на запущенный Host (иначе 409).
+- Язык интерфейса: `ru*` → русский, иначе английский.
+- Логи: `$DSH_HOME/logs/telegram-bot.log`, JSONL, `0600`, 2 МБ × 3; токен редактируется.
+- Логи — через `/admin` → «Логи»; доступно только админу.
+- Не логировать текст сообщений; только id, метод и код ошибки.
+- Web-страница настроек: токен + ID админа уже есть; порог баланса и «Скачать лог» — позже.
+- Настройки: токен — только в credentials ref `DSH_TELEGRAM_BOT_TOKEN` (write-only remote); ID админа — volatile `adminUserId` в конфиге плагина.
+- Клиентская страница: `dsh.client` + `exports["./client"]` + `lib/client.js`; без неё страница не появится, host-бот продолжит работать.
+- `pnpm build` собирает host (`tsc`) и client (`tsdown`); `pnpm check` проверяет оба.
+- Прогресс: один на `sessionId`; события старой сессии после переключения всё равно маршрутизируются через `sessionChats`; throttle не теряет последнюю стадию.
+- Рестарт Harness: только через `pnpm dsh web --no-open`, не сырой `node ... bin.ts web` (иначе теряется pnpm-разрешение модулей).
+- Публичный репозиторий: `.gitignore` исключает `node_modules`, логи, env и локальный state; `README.md` — английский, `README.ru.md` — русский, ссылки между версиями; `lib/` и `dist/*.tgz` закоммичены, чтобы установка не требовала пересборки.
+- В репозитории и архиве не должно быть реального токена и Telegram ID; перед публикацией проверять `dist/*.tgz` и текстовые файлы.
+
+## Стиль пользователя (User Style)
+
+- Диалог: по-русски, коротко и просто, без лишней теории.
+- UI: ru/en, короткие строки; эмодзи только как статус (💭 🔧 ✍️ ✅ ⚠️).
+- Код: TypeScript strict, маленькие модули, минимум зависимостей.
+- Без runtime-импортов DSH; локальные типы и фасад.
+- Комментарии только там, где логика неочевидна.
+- Сообщения в Telegram: rich Markdown/HTML с fallback; без bash-вывода, без стрима.
+- Пользователь любит постепенные изменения, простые меню и минимум лишних кнопок.

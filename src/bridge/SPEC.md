@@ -1,0 +1,79 @@
+# SPEC: bridge
+
+## Суть работы
+
+Оркестрация между Telegram и DSH: привязка чат→пространство/сессия, выбор фокусной сессии, отправка текста в `sessionController.prompt`, подписка на события хода, уведомления о завершении в других сессиях, сжатие истории и процент контекста.
+
+## Входные данные
+
+- Входящий текст/команды/callback из Telegram.
+- `session/event`: `turn/start`, `assistant/message`, `tool/call`, `tool/result`, `turn/end`, `approval/asked`.
+- `agent/status`.
+- `ctx.workspaceRegistry`, `ctx.sessionController`, `ctx.tokenMeter`, `ctx.commands`.
+- `compaction` не инжектится: ручное сжатие выполняется командой `/compact`, зарегистрированной preset-ом сессии.
+
+## Выходные данные
+
+- `sessionController.prompt` с `requestId = telegram:<chatId>:<messageId>`.
+- Создание сессии при необходимости.
+- События прогресса/финала/уведомлений для `src/telegram`.
+- `commands.execute(agent, '/compact', [], timeout)` и локализованный результат сжатия; процент контекста.
+- Понятные ошибки на языке пользователя.
+
+## Логика (Вариации)
+
+1. Привязка: `chatId → activeWorkspaceId/activeSessionId`.
+2. Выбор фокусной сессии: сохранённая → самая свежая неархивная по `updatedAt` → нет.
+3. Если сессии нет — `sessionController.create({ workspaceId })`.
+4. Входящий текст → `prompt({ requestId: telegram:<chat>:<msgId>, mode: 'queue' })`.
+5. `turn/end` классифицировать: `completed`, `error`, `aborted`, `max-tokens`, `interrupted`.
+6. Фильтровать subagent-сессии; пространство определять по `session.header.cwd` через `resolveByPath`.
+7. Сжатие: только idle; `commands.execute(agent, '/compact', [], timeout)` — тот же preset-scoped обработчик, что в Web; процент из `tokenMeter.contextPressure`.
+8. Reply на сообщение бота: карта `messageId→sessionId`; после рестарта — активная привязка.
+
+### Phase 1 (реализовано в `src/index.ts`)
+
+- Привязка: `chatId → activeWorkspaceId/activeSessionId` в `BindingStore`.
+- При выборе пространства `activeSessionId` сбрасывается.
+- При тексте: первая неархивная сессия пространства или `sessionController.create({ workspaceId })`.
+- `sessionController.prompt` с `requestId = telegram:<chatId>:<messageId>`, `mode: 'queue'`.
+- `session/event` фильтруется: subagent — пропустить; сессия должна быть либо активной привязкой (`store.sessionChat`), либо отслеживаемой после Telegram-промпта (`runtime.sessionChats`).
+- `turn/start`/`tool/call`/`assistant/message`/`turn/end` управляют одним progress-сообщением и отправкой текста.
+- Completion-уведомления для неактивных сессий — следующий шаг Phase 2.2.
+
+### Сессии (Phase 1.2)
+
+- `listSessions(workspace)`: `sessionController.list({}, timeout)`, фильтр по `workspace.sessionIds`, `archivedSessionIds` и `origin === 'subagent'`, сортировка по `updatedAt`.
+- Fallback при ошибке списка — `workspace.sessionIds` без названий.
+- `sessionTitle`: `blank` → «Новая сессия»; иначе `projections.values.title`; fallback `Сессия <id8>`.
+- `activeSessionId` хранится в привязке; смена пространства его сбрасывает.
+- Если сессий 0 — новая создаётся при первом тексте; если 1 — выбирается автоматически; если >1 — picker и `pendingPrompt`.
+
+### Параллельные пространства и сессии
+
+- При `prompt` из Telegram `runtime.sessionChats.set(sessionId, chatId)`; мапа не сбрасывается при переключении пространства/сессии.
+- `chatForSession` сначала смотрит `sessionChats`, затем активную привязку; по этому chat идут progress, финальный текст, approvals/questions.
+- `runtime.progress` ключуется `sessionId`, поэтому у каждого хода своё сообщение и свой throttle; несколько сессий обновляются параллельно.
+- `turn/end` удаляет `progress` и `sessionChats` для этой сессии; после рестарта Host мапа теряется (in-memory).
+- `editProgress` не теряет последнюю стадию: при throttle сохраняет `pendingText` и применяет таймером через 1.5 с; `turn/end`/ошибка очищают таймер.
+
+### Управление и интерактив (Phase 1.3 / 2)
+
+- `getContextLabel`: `resolveAgent` + `tokenMeter.contextPressure`, кэш 15 с; сброс после сжатия.
+- `getBalance`: `accountController.getBalance`, кэш 60 с; формат `$`/`¥`.
+- `runCompact`: idle-проверка, `commands.execute(agent, '/compact')`, маппинг результата (успех/нет истории/занято/отменено/изменено/резюме/commit/persistence), сброс context-кэша.
+- `stopActive`: `agent.cancel({ kind: 'user' })`.
+- `handleApproval`: для сессии, привязанной к чату или отслеживаемой после Telegram-промпта; иначе `next()`; 10 минут; outcome.
+- `handleQuestion`: то же; только single-select с options; иначе `next()`; ответы по индексам; 10 минут.
+- После `turn/end`: проверка низкого баланса (USD ≤ threshold, не чаще 6 ч).
+
+- `runCompact` вызывает preset-команду `/compact` через `commands`, потому что корневой `compaction-basic` в web-профиле отключён, а сервис живёт в scope preset.
+
+## Обработка ошибок
+
+- `session/writer-held` → сессия занята другим процессом.
+- `session/not-found` → очистить привязку, выбрать заново.
+- `workspace/not-found` → показать picker.
+- `session/agent-busy` → выбрать другую сессию.
+- `busy/cancelled/changed/summary/commit/persistence` при сжатии → понятные тексты.
+- subagent/чужое пространство → не уведомлять.

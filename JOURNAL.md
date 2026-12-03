@@ -1,0 +1,15 @@
+# JOURNAL
+
+<!-- Append-only. Формат: [YYYY-MM-DD HH:MM] [Модуль] Краткое изменение. -->
+
+[2026-12-03 01:46] [docs] Atlas инициализирован; записаны MEMORY.md и 6 SPEC.md для Telegram-плагина (progress-edit, меню, сжатие, ru/en).
+[2026-12-03 11:27] [telegram-bot] Phase 0: бандл собран и установлен, standalone /start прошёл; для загрузки в DSH нужен рестарт.
+[2026-12-03 11:37] [logging] Добавлен файловый лог ошибок (JSONL, 0600, ротация 2 МБ × 3), редактирование токена и команда /logs.
+[2026-12-03 12:03] [telegram-bot] Phase 1.1: inline-выбор пространства, текст в сессию, progress-сообщение, финальный текст, привязки в storageDomain.
+[2026-12-03 12:29] [telegram-bot] Phase 1.2: выбор сессии/ветки после пространства, pendingPrompt, /new, названия из projections.
+[2026-12-03 12:53] [telegram-bot] Rich Markdown/HTML output, H1-баланс и цветное меню, звук on/off, сжатие с %, /stop, /status, low-balance warning, approvals/questions кнопками.
+[2026-12-03 13:46] [telegram-bot] Added /admin (logs+restart), fixed /compact via commands, rounded balance, stop confirmation, startup greeting, simplified menu, fixed storage valueSchema.
+[2026-12-03 17:55] [telegram-bot] Added client settings page (token write-only via credentials, admin ID via volatile config), auto-restart on settings/credentials events, v0.2.0 installable tarball.
+[2026-12-03 18:31] [telegram-bot] Fixed restart via pnpm, token retry, per-session event routing and progress coalescing for parallel workspaces.
+[2026-12-03 18:42] [telegram-bot] Fixed client bundle CJS wrapper (exports is not defined), added top Configure action and row settings page; verified in headless Web UI.
+[2026-12-03 18:58] [docs] README.md переведён на английский, добавлен README.ru.md; созданы .gitignore и LICENSE, архив 0.2.0 пересобран; проверка на токен/ID чистая.

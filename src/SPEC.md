@@ -1,0 +1,65 @@
+# SPEC: src
+
+## Суть работы
+
+Точка входа Cordis-плагина `dsh-telegram-bot`: читает конфиг, проверяет обязательные поля, поднимает Telegram-бота и связывает его с DSH-сервисами. Плагин устанавливается в профиль `web` как внешний бандл и не меняет исходники DSH.
+
+## Входные данные
+
+- `config` (schemastery `Config`): `adminUserId?` (volatile), `allowedUserIds?` (default `[]`), `botTokenRef?` (default `DSH_TELEGRAM_BOT_TOKEN`), `botToken?` (secret), `apiRoot?`, `lowBalanceUsd?` (default 1), `rich?` (default true).
+- `ctx`: профиль `web` с обязательными `workspaceRegistry`, `sessionController`, `credentials`, `commands`; опциональными `accountController` (баланс), `tokenMeter` (процент контекста), `storageDomain` (привязки), `settings`.
+- `adminUserId` приходит как `Volatile`-ссылка; при старте и после `settings/document-updated` значение перечитывается.
+- Токен читается из credentials по `botTokenRef` (или `config.botToken` для headless); если токена нет — плагин живёт без polling.
+- `compaction` не инжектится: сжатие идёт через команду `/compact` сервиса `commands`.
+- События: `session/event`, `approval/request`, `user-questions/request`, `credentials/reference-updated`, `settings/document-updated`, lifecycle плагина.
+- `ctx.logger` — зеркало файлового лога.
+
+## Выходные данные
+
+- Запущенный/остановленный grammY polling; при отсутствии токена polling не стартует.
+- Записи в `ctx.logger` и `$DSH_HOME/logs/telegram-bot.log` без токена и содержимого сообщений.
+- Disposer, который останавливает бота и таймеры.
+- Rich-меню с H1-балансом (два знака после запятой), пространством, сессией, контекстом и цветными кнопками.
+- Одно редактируемое progress-сообщение, финальный rich-текст частями по 3800 символов.
+- Админ-экран: лог документом и перезапуск Harness с подтверждением.
+- Приветствие «Harness на связи» админу при свежем старте процесса.
+- Клиентская страница `lib/client.js`: форма токена и ID админа в `plugins.bundle.config` и `plugins.row.config`, кнопка «Настроить» в `plugins.detail.actions`.
+- `lib/index.js` экспортирует `Config` для settings-формы.
+
+## Логика (Вариации)
+
+1. Валидировать конфиг: allowlist может быть пустым, админ опционален (до настройки).
+2. Разрешить токен через `credentials.resolve(botTokenRef)`; при HMR-гонке credentials повторять до 3 с, затем лог `token-missing`; плагин остаётся загруженным без polling.
+3. Вычислить админа: `config.adminUserId` (volatile) или первый `allowedUserIds`; админ всегда добавляется в allowlist.
+4. Открыть `BindingStore` в домене `telegram_bridge`; при ошибке — memory-only.
+5. Создать `BotRuntime`, подписаться на `session/event`, `approval/request`, `user-questions/request`.
+6. Установить команды: в нижнем меню только `/start`; `/admin` — chat-scope только для админа.
+7. На свежем старте процесса (uptime < 180 с) отправить админу rich-приветствие; при HMR не дублировать.
+8. `/start` и `/menu` — один rich-экран; текст уходит в `sessionController.prompt` с `requestId`.
+9. Сжатие: idle-проверка → `commands.execute(agent, '/compact')`; context-кэш сбрасывается.
+10. Баланс: `accountController.getBalance`, кэш 60 с, два знака после запятой.
+11. Стоп: подтверждение в rich-меню, затем `agent.cancel({ kind: 'user' })`.
+12. `/admin`: лог документом; перезапуск Harness после подтверждения — фоновый re-exec через `pnpm dsh web --no-open` (не сырой Node, иначе pnpm-разрешение модулей теряется).
+13. Runtime перезапускается по `credentials/reference-updated` (токен) и `settings/document-updated` (ID админа); `start()` перечитывает volatile-конфиг.
+14. Клиентская страница сохраняет токен в credentials через write-only remote и ID админа в config form; после этого host перезапускает polling.
+15. При HMR/reload — остановить старый runtime, поднять новый; привязки сохраняются.
+16. Звук: `ChatBinding.sound`; при выключенном — `disable_notification: true` для ответов, progress и приветствия.
+
+## Обработка ошибок
+
+- Нет токена → лог `token-missing`, polling не стартует; после сохранения токена в настройках плагин перезапускается автоматически.
+- Невалидный `adminUserId`/`allowedUserIds` → плагин не загружается, понятный лог.
+- 401 неверный токен → лог, остановка polling.
+- 409 конфликт polling → backoff, лог.
+- Недоступен обязательный сервис → плагин не загружается.
+- `storageDomain`/схема записи недоступны → memory-only, лог `state-open-failed`; HMR-гонка домена ретраится.
+- Rich send/edit failure → rich HTML fallback → plain text; меню → classic inline keyboard.
+- `accountController` отсутствует/ошибка → баланс `—`, лог `balance-failed`.
+- `/compact` недоступен (`commands` нет, команда не найдена) → понятный отказ; ошибки команды → локализованный текст.
+- Approval timeout 10 мин → `unavailable`; abort → `cancelled`.
+- Question timeout/abort → пустые `selected`; multi-select/free-text → `next()` (Web).
+- Низкий баланс: предупреждение не чаще 1 раза в 6 часов; сбрасывается при балансе выше порога.
+- Перезапуск: при ошибке spawn — лог `restart-failed` и сообщение в Telegram, процесс не завершается; ошибки дочернего процесса — в `$DSH_HOME/logs/harness-restart.log`.
+- После рестарта браузерная сессия может потребовать обновления страницы; cookie подписана долговременным секретом, но launch URL нового процесса другой.
+- Клиентская страница: `credentials.describe`/`set` refuse → «Не удалось сохранить»; `configForms` unavailable → поля disabled; клиентский бандл не загружен → страница не появляется, host-бот работает.
+- Новый бандл/клиентская страница требуют рестарта Host; HMR не всегда подхватывает новый клиентский entry.

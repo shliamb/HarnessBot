@@ -1,0 +1,6 @@
+# Bundle layer: insert the Telegram bot row into the DSH profile.
+# The row id is deployment-local; the package name must match package.json.
+
+- insert:
+    - id: telegram-bot
+      name: 'dsh-telegram-bot'

@@ -1,0 +1,2407 @@
+/**
+ * dsh-telegram-bot — Phase 1 (text bridge).
+ *
+ * Telegram workspace picker, text prompts into the selected DSH Session, one
+ * edited progress message per Turn, and plain final text. All Host services
+ * are described locally; no DSH package is imported at runtime.
+ */
+
+import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { openSync } from 'node:fs'
+import { Bot, InlineKeyboard, InputFile, type Context } from 'grammy'
+import z from '@deepseek-ai/schemastery'
+import { createPluginLogger, type PluginLogger } from './logging/index.js'
+import { BindingStore, type ChatBinding } from './state/index.js'
+
+export const name = 'telegram-bot'
+export const inject = ['workspaceRegistry', 'sessionController', 'credentials', 'commands']
+
+type Locale = 'ru' | 'en'
+
+interface Workspace {
+  readonly id: string
+  readonly title: string
+  readonly path: string
+  readonly sessionIds: readonly string[]
+}
+
+interface WorkspaceRegistry {
+  list(): Workspace[]
+  get(id: string): Workspace | undefined
+  readonly archivedSessionIds: readonly string[]
+}
+
+interface SessionSummary {
+  readonly sessionId: string
+  readonly updatedAt: number
+  readonly running: boolean
+  readonly blank: boolean
+  readonly origin?: 'subagent'
+  readonly projections?: {
+    readonly values?: {
+      readonly title?: unknown
+    }
+  }
+}
+
+interface Agent {
+  readonly status: 'idle' | 'running'
+  readonly session: { readonly id: string }
+  readonly ctx: { get(name: string): unknown }
+  cancel(cause: { kind: 'user' }): void
+}
+
+interface SessionController {
+  list(request: unknown, signal: AbortSignal): Promise<{ items: SessionSummary[] }>
+  create(request: { workspaceId?: string; cwd?: string }): Promise<{ sessionId: string }>
+  resolveAgent(sessionId: string): Promise<{ agent?: Agent; error?: { code: string; message: string } }>
+  prompt(
+    request: {
+      requestId: string
+      sessionId: string
+      mode: 'queue' | 'steer'
+      content: Array<{ type: 'text'; text: string }>
+    },
+    signal: AbortSignal,
+  ): Promise<{ accepted: true }>
+}
+
+interface TokenMeter {
+  contextPressure(session: unknown): { pressureTokens?: number; contextWindow?: number }
+}
+
+interface CommandExecution {
+  readonly result: {
+    readonly kind: 'success' | 'error'
+    readonly text?: string
+  }
+}
+
+interface CommandsService {
+  execute(
+    agent: Agent,
+    line: string,
+    attachments: readonly unknown[],
+    signal: AbortSignal,
+  ): Promise<CommandExecution | undefined>
+}
+
+interface AccountWallet {
+  readonly currency: string
+  readonly balance: string
+}
+
+type AccountBalance = {
+  readonly status: 'ready'
+  readonly value: readonly AccountWallet[]
+  readonly bonusWallets: readonly AccountWallet[]
+} | { readonly status: 'failed' }
+
+interface AccountController {
+  getBalance(client: {
+    version: string
+    locale: string
+    timezoneOffsetSeconds: number
+  }): Promise<AccountBalance | null>
+}
+
+type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'
+
+interface ApprovalRequest {
+  readonly agent: Agent
+  readonly toolName: string
+  readonly callId?: string
+  readonly reason?: string
+  readonly signal?: AbortSignal
+}
+
+interface AskQuestionOption {
+  readonly label: string
+  readonly description?: string
+}
+
+interface AskQuestionItem {
+  readonly id: string
+  readonly question: string
+  readonly detail?: string
+  readonly header?: string
+  readonly options?: readonly AskQuestionOption[]
+  readonly multiSelect?: boolean
+}
+
+interface AskQuestionRequest {
+  readonly questions: readonly AskQuestionItem[]
+  readonly agent?: Agent
+  readonly signal?: AbortSignal
+  readonly wait?: unknown
+}
+
+interface AskQuestionAnswerItem {
+  readonly id: string
+  readonly selected: string[]
+  readonly custom?: string
+}
+
+interface AskQuestionAnswer {
+  readonly answers: AskQuestionAnswerItem[]
+}
+
+interface Credentials {
+  resolve(ref: string): Promise<{ value: string } | undefined>
+}
+
+interface Logger {
+  info(message: string): void
+  warn(message: string): void
+  error(message: string): void
+}
+
+interface DshSession {
+  readonly id: string
+  readonly header: {
+    readonly origin?: 'subagent'
+    readonly cwd?: string
+  }
+}
+
+interface DshSessionEvent {
+  readonly type: string
+  readonly data: Record<string, unknown>
+}
+
+interface HarnessContext {
+  readonly logger: Logger
+  get(name: string): unknown
+  effect(create: () => void | (() => void | Promise<void>)): unknown
+  on(event: 'session/event', listener: (session: DshSession, event: DshSessionEvent) => void): () => void
+  on(event: 'credentials/reference-updated', listener: (ref: string) => void): () => void
+  on(event: 'settings/document-updated', listener: (namespace: string, revision: number) => void): () => void
+  on(
+    event: 'approval/request',
+    listener: (request: ApprovalRequest, next: () => Promise<ApprovalOutcome>) => Promise<ApprovalOutcome>,
+  ): () => void
+  on(
+    event: 'user-questions/request',
+    listener: (request: AskQuestionRequest, next: () => Promise<AskQuestionAnswer>) => Promise<AskQuestionAnswer>,
+  ): () => void
+}
+
+interface Config {
+  readonly allowedUserIds?: readonly number[]
+  readonly adminUserId?: number
+  readonly botTokenRef?: string
+  readonly botToken?: string
+  readonly apiRoot?: string
+  readonly lowBalanceUsd?: number
+  readonly rich?: boolean
+}
+
+/**
+ * Loader/settings schema. Only `adminUserId` is volatile: it is the one field
+ * the Telegram settings page reads back. The bot token lives in credentials and
+ * never rides a settings response.
+ */
+export const Config = z.object({
+  adminUserId: z.number().step(1).min(1).volatile(),
+  allowedUserIds: z.array(z.number().step(1).min(1)).default([]),
+  botTokenRef: z.string().default('DSH_TELEGRAM_BOT_TOKEN'),
+  botToken: z.string().role('secret'),
+  apiRoot: z.string(),
+  lowBalanceUsd: z.number().min(0).default(1),
+  rich: z.boolean().default(true),
+})
+
+interface TelegramErrorLike {
+  readonly error_code?: number
+  readonly description?: string
+  readonly parameters?: { readonly retry_after?: number }
+}
+
+interface ProgressState {
+  readonly chatId: number
+  readonly messageId: number
+  lastEditAt: number
+  pendingText?: string
+  timer?: ReturnType<typeof setTimeout>
+}
+
+interface PendingPrompt {
+  readonly text: string
+  readonly messageId: number
+}
+
+interface MenuState {
+  readonly binding?: ChatBinding
+  readonly balance?: string
+  readonly context?: string
+  readonly sound: boolean
+}
+
+interface BalanceCache {
+  value?: string
+  amount?: number
+  currency?: string
+  at: number
+}
+
+interface PendingApproval {
+  readonly chatId: number
+  readonly messageId: number
+  readonly locale: Locale
+  readonly finish: (outcome: ApprovalOutcome) => void
+}
+
+interface PendingQuestion {
+  readonly questions: readonly AskQuestionItem[]
+  readonly answers: Map<number, string>
+  readonly chatId: number
+  readonly messageId: number
+  readonly locale: Locale
+  readonly finish: (answer: AskQuestionAnswer) => void
+}
+
+interface BotRuntime {
+  readonly bot: Bot
+  readonly store: BindingStore
+  readonly workspaces: WorkspaceRegistry
+  readonly sessions: SessionController
+  readonly account: AccountController | undefined
+  readonly tokenMeter: TokenMeter | undefined
+  readonly commands: CommandsService | undefined
+  readonly adminUserId: number | undefined
+  readonly allowedUserIds: readonly number[]
+  readonly logger: PluginLogger
+  readonly progress: Map<string, ProgressState>
+  readonly sessionChats: Map<string, number>
+  readonly queues: Map<number, Promise<void>>
+  readonly pendingPrompt: Map<number, PendingPrompt>
+  readonly pendingApprovals: Map<string, PendingApproval>
+  readonly pendingQuestions: Map<string, PendingQuestion>
+  readonly balanceCache: BalanceCache
+  readonly contextCache: Map<string, { percent?: number; at: number }>
+  readonly lowBalanceWarnedAt: Map<number, number>
+  readonly rich: boolean
+  readonly lowBalanceUsd: number
+}
+
+const STRINGS = {
+  ru: {
+    choose: 'Выбери рабочее пространство:',
+    active: 'Активное',
+    none: 'Пространств пока нет. Создай его в DSH Web.',
+    write: 'Потом просто напиши текст.',
+    refresh: '🔄 Обновить',
+    notFound: 'Пространство не найдено',
+    selected: 'Открыто',
+    thinking: '💭 Думает…',
+    writing: '✍️ Пишет ответ…',
+    done: '✅ Готово',
+    error: '⚠️ Ошибка',
+    stopped: '⏹ Остановлено',
+    maxTokens: '⚠️ Лимит вывода',
+    interrupted: '⚠️ Прервано',
+    blocked: '⛔ Заблокировано',
+    logsEmpty: 'Логов пока нет.',
+    busy: 'Сессия занята другим процессом.',
+    sessionMissing: 'Сессия не найдена. Выбери пространство заново.',
+    workspaceMissing: 'Пространство не найдено. Выбери заново.',
+    noWorkspace: 'Сначала выбери рабочее пространство: /menu',
+    selectSession: 'Выбери сессию:',
+    noSessions: 'В этом пространстве пока нет сессий. Напиши текст — создам новую.',
+    sessions: '🔄 Сессии',
+    backToWorkspaces: '◀️ Пространства',
+    newSession: '➕ Новая сессия',
+    newSessionTitle: 'Новая сессия',
+    session: 'Сессия',
+    opened: 'Открыто',
+    pendingText: 'Выбери сессию — текст отправится после выбора.',
+    createFailed: 'Не удалось создать сессию.',
+    sessionNotFound: 'Сессия не найдена',
+    menu: 'Меню',
+    balance: 'Баланс',
+    context: 'Контекст',
+    soundOn: '🔔 Звук: вкл',
+    soundOff: '🔕 Звук: выкл',
+    workspaces: '📂 Пространства',
+    compact: '🗜 Сжать',
+    compactHistory: 'Сжать историю?',
+    compactUnavailable: 'Сжатие недоступно в этой сессии.',
+    compactRunning: 'Идёт работа; сжать можно после завершения.',
+    compactNoHistory: 'Нечего сжимать.',
+    compactConfirm: 'Старая история будет заменена кратким резюме.',
+    compactDone: 'История сжата.',
+    stop: '⏹ Стоп',
+    stopDone: 'Остановлено.',
+    stopIdle: 'Нечего останавливать.',
+    status: 'ℹ️ Статус',
+    notAvailable: 'н/д',
+    noActiveSession: 'Сессия не выбрана.',
+    lowBalanceTitle: '⚠️ Низкий баланс',
+    lowBalanceText: 'Пополните счёт.',
+    home: '🏠 Меню',
+    back: '◀️ Назад',
+    notSelected: 'не выбрано',
+    notSelectedSession: 'не выбрана',
+    compactBusy: 'Сжатие уже идёт или агент занят.',
+    compactCancelled: 'Сжатие отменено.',
+    compactChanged: 'История изменилась; попробуйте ещё раз.',
+    compactSummary: 'Не удалось получить резюме.',
+    compactCommit: 'Сжатие завершилось не полностью.',
+    compactPersistence: 'Не удалось сохранить сессию.',
+    statusTitle: 'Статус',
+    agent: 'Агент',
+    running: 'работает',
+    idle: 'ожидает',
+    approvalTitle: '🔐 Требуется подтверждение',
+    approvalAllow: '✅ Разрешить',
+    approvalDeny: '❌ Отклонить',
+    approvalAllowed: '✅ Разрешено',
+    approvalRejected: '❌ Отклонено',
+    approvalTimeout: '⌛ Подтверждение не получено',
+    questionTitle: '❓ Вопрос агента',
+    questionTimeout: '⌛ Вопрос без ответа',
+    questionSelected: 'Выбрано',
+    cancel: 'Отмена',
+    stopConfirmTitle: '⏹ Остановить работу?',
+    stopConfirmText: 'Текущий ход агента будет прерван.',
+    stopYes: 'Да, остановить',
+    adminTitle: 'Админ-меню',
+    adminLogs: '📄 Логи',
+    adminRestart: '🔄 Перезапустить Harness',
+    restartConfirmTitle: '🔄 Перезапустить Harness?',
+    restartConfirmText: 'Текущая работа агента прервётся. Продолжить?',
+    restartYes: 'Да, перезапустить',
+    restarting: 'Перезапускаю Harness…',
+    restartDone: 'Harness перезапускается. Бот вернётся через несколько секунд.',
+    accessDenied: 'Нет доступа.',
+    logsFailed: 'Не удалось отправить лог.',
+    onlineTitle: 'Harness на связи',
+    onlineText: 'Бот запущен и готов к работе.',
+    openMenu: 'Меню',
+  },
+  en: {
+    choose: 'Choose a workspace:',
+    active: 'Active',
+    none: 'No workspaces yet. Create one in DSH Web.',
+    write: 'Then just send text.',
+    refresh: '🔄 Refresh',
+    notFound: 'Workspace not found',
+    selected: 'Opened',
+    thinking: '💭 Thinking…',
+    writing: '✍️ Writing…',
+    done: '✅ Done',
+    error: '⚠️ Error',
+    stopped: '⏹ Stopped',
+    maxTokens: '⚠️ Output limit',
+    interrupted: '⚠️ Interrupted',
+    blocked: '⛔ Blocked',
+    logsEmpty: 'No logs yet.',
+    busy: 'The Session is busy in another process.',
+    sessionMissing: 'Session not found. Choose the workspace again.',
+    workspaceMissing: 'Workspace not found. Choose it again.',
+    noWorkspace: 'Choose a workspace first: /menu',
+    selectSession: 'Choose a session:',
+    noSessions: 'No sessions in this workspace yet. Send text — I will create one.',
+    sessions: '🔄 Sessions',
+    backToWorkspaces: '◀️ Workspaces',
+    newSession: '➕ New session',
+    newSessionTitle: 'New session',
+    session: 'Session',
+    opened: 'Opened',
+    pendingText: 'Choose a session — the text will be sent after selection.',
+    createFailed: 'Could not create a session.',
+    sessionNotFound: 'Session not found',
+    menu: 'Menu',
+    balance: 'Balance',
+    context: 'Context',
+    soundOn: '🔔 Sound: on',
+    soundOff: '🔕 Sound: off',
+    workspaces: '📂 Workspaces',
+    compact: '🗜 Compact',
+    compactHistory: 'Compact history?',
+    compactUnavailable: 'Compaction is unavailable in this session.',
+    compactRunning: 'Work is running; compact after it finishes.',
+    compactNoHistory: 'No compactable history.',
+    compactConfirm: 'Older history will be replaced by a short summary.',
+    compactDone: 'History compacted.',
+    stop: '⏹ Stop',
+    stopDone: 'Stopped.',
+    stopIdle: 'Nothing to stop.',
+    status: 'ℹ️ Status',
+    notAvailable: 'n/a',
+    noActiveSession: 'No session selected.',
+    lowBalanceTitle: '⚠️ Low balance',
+    lowBalanceText: 'Please top up.',
+    home: '🏠 Menu',
+    back: '◀️ Back',
+    notSelected: 'not selected',
+    notSelectedSession: 'not selected',
+    compactBusy: 'Compaction is already running or the agent is busy.',
+    compactCancelled: 'Compaction cancelled.',
+    compactChanged: 'History changed; please retry.',
+    compactSummary: 'Could not produce a summary.',
+    compactCommit: 'Compaction did not finish cleanly.',
+    compactPersistence: 'Could not save the Session.',
+    statusTitle: 'Status',
+    agent: 'Agent',
+    running: 'running',
+    idle: 'idle',
+    approvalTitle: '🔐 Approval required',
+    approvalAllow: '✅ Allow',
+    approvalDeny: '❌ Reject',
+    approvalAllowed: '✅ Allowed',
+    approvalRejected: '❌ Rejected',
+    approvalTimeout: '⌛ Approval timed out',
+    questionTitle: '❓ Agent question',
+    questionTimeout: '⌛ Question timed out',
+    questionSelected: 'Selected',
+    cancel: 'Cancel',
+    stopConfirmTitle: '⏹ Stop the work?',
+    stopConfirmText: 'The current agent turn will be interrupted.',
+    stopYes: 'Yes, stop',
+    adminTitle: 'Admin menu',
+    adminLogs: '📄 Logs',
+    adminRestart: '🔄 Restart Harness',
+    restartConfirmTitle: '🔄 Restart Harness?',
+    restartConfirmText: 'The current agent work will be interrupted. Continue?',
+    restartYes: 'Yes, restart',
+    restarting: 'Restarting Harness…',
+    restartDone: 'Harness is restarting. The bot will be back in a few seconds.',
+    accessDenied: 'Access denied.',
+    logsFailed: 'Could not send the log.',
+    onlineTitle: 'Harness is online',
+    onlineText: 'The bot is running and ready.',
+    openMenu: 'Menu',
+  },
+} as const
+
+type StringKey = keyof typeof STRINGS.ru
+
+function t(locale: Locale, key: StringKey): string {
+  return STRINGS[locale][key]
+}
+
+function localeOf(languageCode: string | undefined): Locale {
+  return languageCode?.toLowerCase().startsWith('ru') === true ? 'ru' : 'en'
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function codeOf(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null) return undefined
+  const code = (error as { code?: unknown }).code
+  return typeof code === 'string' ? code : undefined
+}
+
+function telegramErrorOf(error: unknown): TelegramErrorLike {
+  return typeof error === 'object' && error !== null ? error as TelegramErrorLike : {}
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null ? value as Record<string, unknown> : undefined
+}
+
+function stringField(value: unknown): string | undefined {
+  const record = asRecord(value)
+  for (const key of ['command', 'cmd', 'script', 'pattern', 'path', 'query']) {
+    const candidate = record?.[key]
+    if (typeof candidate === 'string' && candidate.length > 0) return candidate
+  }
+  return undefined
+}
+
+function toolDetail(raw: unknown): string | undefined {
+  if (typeof raw !== 'string' || raw.length === 0) return undefined
+  try {
+    return stringField(JSON.parse(raw))
+  } catch {
+    return undefined
+  }
+}
+
+function truncate(value: string, max: number): string {
+  return value.length <= max ? value : `${value.slice(0, max - 1)}…`
+}
+
+function splitText(text: string, max: number): string[] {
+  if (text.length <= max) return [text]
+  const parts: string[] = []
+  let rest = text
+  while (rest.length > max) {
+    let cut = rest.lastIndexOf('\n\n', max)
+    if (cut < max * 0.5) cut = rest.lastIndexOf('\n', max)
+    if (cut < max * 0.5) cut = rest.lastIndexOf(' ', max)
+    if (cut <= 0) cut = max
+    parts.push(rest.slice(0, cut).trimEnd())
+    rest = rest.slice(cut).trimStart()
+  }
+  if (rest.length > 0) parts.push(rest)
+  return parts
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise(resolve => {
+    if (signal.aborted) {
+      resolve()
+      return
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      resolve()
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function optionalString(value: unknown, field: string): string | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new TypeError(`telegram-bot: config.${field} must be a non-empty string`)
+  }
+  return value
+}
+
+function optionalNumber(value: unknown, field: string): number | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new TypeError(`telegram-bot: config.${field} must be a non-negative number`)
+  }
+  return value
+}
+
+function optionalBoolean(value: unknown, field: string): boolean | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'boolean') {
+    throw new TypeError(`telegram-bot: config.${field} must be a boolean`)
+  }
+  return value
+}
+
+function unwrapVolatile<T>(value: unknown): T | undefined {
+  if (value === null || value === undefined) return undefined
+  if (typeof value === 'object') {
+    const get = (value as { get?: unknown }).get
+    if (typeof get === 'function') return (get as () => T | undefined).call(value)
+  }
+  return value as T | undefined
+}
+
+function parseConfig(raw: unknown): Config {
+  if (raw === undefined || raw === null) raw = {}
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new TypeError('telegram-bot: config must be an object')
+  }
+  const value = raw as Record<string, unknown>
+  const allowed = value.allowedUserIds
+  if (
+    allowed !== undefined
+    && (!Array.isArray(allowed)
+      || !allowed.every(id => typeof id === 'number' && Number.isSafeInteger(id) && id > 0))
+  ) {
+    throw new TypeError('telegram-bot: config.allowedUserIds must be an array of Telegram user IDs')
+  }
+  const botTokenRef = optionalString(value.botTokenRef, 'botTokenRef')
+  const botToken = optionalString(value.botToken, 'botToken')
+  const apiRoot = optionalString(value.apiRoot, 'apiRoot')
+  const adminCandidate = optionalNumber(unwrapVolatile(value.adminUserId), 'adminUserId')
+  if (adminCandidate !== undefined && (!Number.isSafeInteger(adminCandidate) || adminCandidate <= 0)) {
+    throw new TypeError('telegram-bot: config.adminUserId must be a positive Telegram user ID')
+  }
+  const lowBalanceValue = unwrapVolatile(value.lowBalanceUsd)
+  const richValue = unwrapVolatile(value.rich)
+  const lowBalanceUsd = lowBalanceValue === undefined ? undefined : optionalNumber(lowBalanceValue, 'lowBalanceUsd')
+  const rich = richValue === undefined ? undefined : optionalBoolean(richValue, 'rich')
+  return {
+    allowedUserIds: (allowed as number[] | undefined) ?? [],
+    ...(adminCandidate === undefined ? {} : { adminUserId: adminCandidate }),
+    ...(botTokenRef === undefined ? {} : { botTokenRef }),
+    ...(botToken === undefined ? {} : { botToken }),
+    ...(apiRoot === undefined ? {} : { apiRoot }),
+    ...(lowBalanceUsd === undefined ? {} : { lowBalanceUsd }),
+    ...(rich === undefined ? {} : { rich }),
+  }
+}
+
+async function resolveToken(config: Config, credentials: Credentials | undefined): Promise<string | undefined> {
+  if (config.botToken !== undefined) return config.botToken
+  if (credentials === undefined) return undefined
+  const ref = config.botTokenRef ?? 'DSH_TELEGRAM_BOT_TOKEN'
+  const resolved = await credentials.resolve(ref)
+  return resolved?.value
+}
+
+async function resolveBotToken(
+  ctx: HarnessContext,
+  config: Config,
+  credentials: Credentials | undefined,
+  signal: AbortSignal,
+): Promise<string | undefined> {
+  // HMR can briefly reload us before the credentials service is addressable.
+  // Retry instead of entering a permanent token-missing state.
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const active = (ctx.get('credentials') as Credentials | undefined) ?? credentials
+    const token = await resolveToken(config, active)
+    if (token !== undefined) return token
+    if (signal.aborted) return undefined
+    await sleep(300, signal)
+  }
+  return undefined
+}
+
+function commandsFor(locale: Locale): Array<{ command: string; description: string }> {
+  return [{
+    command: 'start',
+    description: locale === 'ru' ? 'Меню и баланс' : 'Menu and balance',
+  }]
+}
+
+function adminCommandsFor(locale: Locale): Array<{ command: string; description: string }> {
+  return [
+    ...commandsFor(locale),
+    {
+      command: 'admin',
+      description: locale === 'ru' ? 'Админ-меню' : 'Admin menu',
+    },
+  ]
+}
+
+async function installCommands(bot: Bot, logger: PluginLogger, adminUserId: number | undefined): Promise<void> {
+  try {
+    await bot.api.setMyCommands(commandsFor('ru'), { language_code: 'ru' })
+    await bot.api.setMyCommands(commandsFor('en'), { language_code: 'en' })
+    if (adminUserId === undefined) return
+    // Only the admin sees /admin in the Telegram command list.
+    await bot.api.setMyCommands(adminCommandsFor('ru'), {
+      scope: { type: 'chat', chat_id: adminUserId },
+      language_code: 'ru',
+    })
+    await bot.api.setMyCommands(adminCommandsFor('en'), {
+      scope: { type: 'chat', chat_id: adminUserId },
+      language_code: 'en',
+    })
+  } catch (error: unknown) {
+    logger.warn('commands-failed', `could not set bot commands: ${messageOf(error)}`)
+  }
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+}
+
+function formatWallet(wallet: AccountWallet): string {
+  const symbol = wallet.currency === 'USD' ? '$' : wallet.currency === 'CNY' ? '¥' : `${wallet.currency} `
+  const amount = Number.parseFloat(wallet.balance)
+  return `${symbol}${Number.isFinite(amount) ? amount.toFixed(2) : wallet.balance}`
+}
+
+async function getBalance(
+  runtime: BotRuntime,
+  locale: Locale,
+  force = false,
+): Promise<{ display?: string; amount?: number; currency?: string }> {
+  if (runtime.account === undefined) return {}
+  const cache = runtime.balanceCache
+  if (!force && cache.value !== undefined && Date.now() - cache.at < 60_000) {
+    return { display: cache.value, amount: cache.amount, currency: cache.currency }
+  }
+  try {
+    const result = await runtime.account.getBalance({
+      version: 'dsh-telegram-bot/0.1.0',
+      locale,
+      timezoneOffsetSeconds: -new Date().getTimezoneOffset() * 60,
+    })
+    if (result === null || result.status !== 'ready') {
+      cache.value = undefined
+      cache.amount = undefined
+      cache.currency = undefined
+      cache.at = Date.now()
+      return {}
+    }
+    const wallet = result.value.find(item => item.currency === 'USD') ?? result.value[0]
+    if (wallet === undefined) {
+      cache.value = undefined
+      cache.amount = undefined
+      cache.currency = undefined
+      cache.at = Date.now()
+      return {}
+    }
+    const amount = Number.parseFloat(wallet.balance)
+    const display = formatWallet(wallet)
+    cache.value = display
+    cache.amount = Number.isFinite(amount) ? amount : undefined
+    cache.currency = wallet.currency
+    cache.at = Date.now()
+    return { display, amount: cache.amount, currency: wallet.currency }
+  } catch (error: unknown) {
+    runtime.logger.warn('balance-failed', messageOf(error))
+    return cache.value === undefined ? {} : { display: cache.value, amount: cache.amount, currency: cache.currency }
+  }
+}
+
+async function getContextLabel(runtime: BotRuntime, binding: ChatBinding | undefined): Promise<string | undefined> {
+  if (runtime.tokenMeter === undefined || binding?.activeSessionId === undefined) return undefined
+  const sessionId = binding.activeSessionId
+  const cached = runtime.contextCache.get(sessionId)
+  if (cached !== undefined && Date.now() - cached.at < 15_000) {
+    return cached.percent === undefined ? undefined : `${cached.percent}%`
+  }
+  try {
+    const result = await runtime.sessions.resolveAgent(sessionId)
+    if (result.agent === undefined) return undefined
+    const pressure = runtime.tokenMeter.contextPressure(result.agent.session)
+    const percent = pressure.pressureTokens !== undefined
+      && pressure.contextWindow !== undefined
+      && pressure.contextWindow > 0
+      ? Math.round(100 * pressure.pressureTokens / pressure.contextWindow)
+      : undefined
+    runtime.contextCache.set(sessionId, { percent, at: Date.now() })
+    return percent === undefined ? undefined : `${percent}%`
+  } catch (error: unknown) {
+    runtime.logger.warn('context-failed', messageOf(error), { sessionId })
+    return undefined
+  }
+}
+
+async function getMenuState(runtime: BotRuntime, chatId: number, locale: Locale): Promise<MenuState> {
+  const binding = runtime.store.get(chatId)
+  const [balance, context] = await Promise.all([
+    getBalance(runtime, locale),
+    getContextLabel(runtime, binding),
+  ])
+  return {
+    binding,
+    balance: balance.display,
+    context,
+    sound: binding?.sound !== false,
+  }
+}
+
+async function maybeWarnLowBalance(
+  runtime: BotRuntime,
+  chatId: number,
+  locale: Locale,
+  silent: boolean,
+): Promise<void> {
+  if (runtime.account === undefined) return
+  const balance = await getBalance(runtime, locale)
+  if (balance.amount === undefined || balance.currency !== 'USD' || balance.amount > runtime.lowBalanceUsd) {
+    runtime.lowBalanceWarnedAt.delete(chatId)
+    return
+  }
+  const last = runtime.lowBalanceWarnedAt.get(chatId) ?? 0
+  if (Date.now() - last < 6 * 60 * 60 * 1_000) return
+  runtime.lowBalanceWarnedAt.set(chatId, Date.now())
+  const text = `${t(locale, 'lowBalanceTitle')}: ${balance.display ?? '—'}\n${t(locale, 'lowBalanceText')}`
+  await sendPlain(runtime, chatId, text, silent)
+}
+
+function compactErrorText(locale: Locale, error: unknown): string {
+  switch (codeOf(error)) {
+    case 'busy': return t(locale, 'compactBusy')
+    case 'cancelled': return t(locale, 'compactCancelled')
+    case 'changed': return t(locale, 'compactChanged')
+    case 'summary': return t(locale, 'compactSummary')
+    case 'commit': return t(locale, 'compactCommit')
+    case 'persistence': return t(locale, 'compactPersistence')
+    default: return messageOf(error)
+  }
+}
+
+async function stopActive(runtime: BotRuntime, chatId: number, locale: Locale): Promise<string> {
+  const binding = runtime.store.get(chatId)
+  if (binding?.activeSessionId === undefined) return t(locale, 'noActiveSession')
+  const result = await runtime.sessions.resolveAgent(binding.activeSessionId)
+  if (result.agent === undefined) return result.error?.message ?? t(locale, 'sessionMissing')
+  if (result.agent.status !== 'running') return t(locale, 'stopIdle')
+  try {
+    result.agent.cancel({ kind: 'user' })
+    return t(locale, 'stopDone')
+  } catch (error: unknown) {
+    runtime.logger.error('stop-failed', messageOf(error), { chatId })
+    return messageOf(error)
+  }
+}
+
+function compactResultText(locale: Locale, text: string | undefined): string {
+  if (text === undefined) return t(locale, 'compactDone')
+  if (text.includes('No compactable history')) return t(locale, 'compactNoHistory')
+  if (text.includes('active compaction, or the agent is not idle')) return t(locale, 'compactRunning')
+  if (text.includes('Compaction cancelled')) return t(locale, 'compactCancelled')
+  if (text.includes('history selected for compaction changed')) return t(locale, 'compactChanged')
+  if (text.includes('useful summary')) return t(locale, 'compactSummary')
+  if (text.includes('did not finish cleanly')) return t(locale, 'compactCommit')
+  if (text.includes('could not be saved')) return t(locale, 'compactPersistence')
+  const counts = /Compacted (\d+) history items \(~(\d+) tokens\)/.exec(text)
+  return counts === null ? text : `${t(locale, 'compactDone')} ${counts[1]} / ~${counts[2]} tokens`
+}
+
+async function runCompact(
+  runtime: BotRuntime,
+  chatId: number,
+  locale: Locale,
+  sessionId: string,
+): Promise<string> {
+  const result = await runtime.sessions.resolveAgent(sessionId)
+  if (result.agent === undefined) return result.error?.message ?? t(locale, 'sessionMissing')
+  if (result.agent.status !== 'idle') return t(locale, 'compactRunning')
+  const commands = runtime.commands
+  if (commands === undefined) return t(locale, 'compactUnavailable')
+  try {
+    // The preset that owns the session registers /compact together with its
+    // isolated compaction backend; calling the command uses the same path as Web.
+    const execution = await commands.execute(result.agent, '/compact', [], AbortSignal.timeout(300_000))
+    runtime.contextCache.delete(sessionId)
+    if (execution === undefined) return t(locale, 'compactUnavailable')
+    runtime.logger.info('compact-result', 'manual compaction finished', {
+      chatId,
+      sessionId,
+      kind: execution.result.kind,
+    })
+    return compactResultText(locale, execution.result.text)
+  } catch (error: unknown) {
+    runtime.logger.error('compact-failed', messageOf(error), {
+      chatId,
+      sessionId,
+      ...(codeOf(error) === undefined ? {} : { code: codeOf(error) }),
+    })
+    return compactErrorText(locale, error)
+  }
+}
+
+async function statusText(runtime: BotRuntime, chatId: number, locale: Locale): Promise<string> {
+  const binding = runtime.store.get(chatId)
+  const workspace = binding?.activeWorkspaceId === undefined ? undefined : runtime.workspaces.get(binding.activeWorkspaceId)
+  const balance = await getBalance(runtime, locale)
+  const context = await getContextLabel(runtime, binding)
+  let agentStatus = '—'
+  if (binding?.activeSessionId !== undefined) {
+    const result = await runtime.sessions.resolveAgent(binding.activeSessionId)
+    agentStatus = result.agent?.status ?? '—'
+  }
+  return [
+    t(locale, 'statusTitle'),
+    `${t(locale, 'balance')}: ${balance.display ?? '—'}`,
+    `${locale === 'ru' ? 'Пространство' : 'Workspace'}: ${workspace?.title ?? t(locale, 'notSelected')}`,
+    `${t(locale, 'session')}: ${binding?.activeSessionId?.slice(0, 8) ?? t(locale, 'notSelectedSession')}`,
+    `${t(locale, 'agent')}: ${agentStatus === 'running' ? t(locale, 'running') : agentStatus === 'idle' ? t(locale, 'idle') : agentStatus}`,
+    `${t(locale, 'context')}: ${context ?? '—'}`,
+    binding?.sound !== false ? t(locale, 'soundOn') : t(locale, 'soundOff'),
+  ].join('\n')
+}
+
+function homeOnlyView(text: string, locale: Locale): { html: string; text: string; keyboard: InlineKeyboard } {
+  return {
+    html: `<p>${escapeHtml(text)}</p><tg-button-row align="left"><tg-button type="callback_data" style="primary" data="menu:home">${escapeHtml(t(locale, 'home'))}</tg-button></tg-button-row>`,
+    text,
+    keyboard: new InlineKeyboard().text(t(locale, 'home'), 'menu:home'),
+  }
+}
+
+function buildAdminView(locale: Locale): { html: string; text: string; keyboard: InlineKeyboard } {
+  const html = [
+    `<h2>${escapeHtml(t(locale, 'adminTitle'))}</h2>`,
+    `<tg-button-row align="left"><tg-button type="callback_data" style="primary" data="admin:logs">${escapeHtml(t(locale, 'adminLogs'))}</tg-button></tg-button-row>`,
+    `<tg-button-row align="left"><tg-button type="callback_data" style="danger" data="admin:restart">${escapeHtml(t(locale, 'adminRestart'))}</tg-button></tg-button-row>`,
+    `<tg-button-row align="left"><tg-button type="callback_data" style="link" data="menu:home">${escapeHtml(t(locale, 'home'))}</tg-button></tg-button-row>`,
+  ].join('\n')
+  const text = [t(locale, 'adminTitle'), t(locale, 'adminLogs'), t(locale, 'adminRestart')].join('\n')
+  const keyboard = new InlineKeyboard()
+    .text(t(locale, 'adminLogs'), 'admin:logs').row()
+    .text(t(locale, 'adminRestart'), 'admin:restart').row()
+    .text(t(locale, 'home'), 'menu:home')
+  return { html, text, keyboard }
+}
+
+function buildRestartView(locale: Locale): { html: string; text: string; keyboard: InlineKeyboard } {
+  const html = [
+    `<h2>${escapeHtml(t(locale, 'restartConfirmTitle'))}</h2>`,
+    `<p>${escapeHtml(t(locale, 'restartConfirmText'))}</p>`,
+    `<tg-button-row align="left"><tg-button type="callback_data" style="danger" data="admin:restart:yes">${escapeHtml(t(locale, 'restartYes'))}</tg-button><tg-button type="callback_data" style="link" data="admin:home">${escapeHtml(t(locale, 'back'))}</tg-button></tg-button-row>`,
+  ].join('\n')
+  const text = [t(locale, 'restartConfirmTitle'), t(locale, 'restartConfirmText')].join('\n')
+  const keyboard = new InlineKeyboard()
+    .text(t(locale, 'restartYes'), 'admin:restart:yes')
+    .text(t(locale, 'back'), 'admin:home')
+  return { html, text, keyboard }
+}
+
+async function sendLogs(grammyCtx: Context, locale: Locale, logger: PluginLogger): Promise<void> {
+  const text = logger.tail(500)
+  if (text.length === 0) {
+    await grammyCtx.reply(t(locale, 'logsEmpty')).catch(() => undefined)
+    return
+  }
+  const stamp = new Date().toISOString().replaceAll(':', '-')
+  try {
+    await grammyCtx.replyWithDocument(new InputFile(Buffer.from(`${text}\n`, 'utf8'), `telegram-bot-${stamp}.log`))
+  } catch (error: unknown) {
+    logger.error('logs-failed', messageOf(error))
+    await grammyCtx.reply(t(locale, 'logsFailed')).catch(() => undefined)
+  }
+}
+
+function restartHarness(logger: PluginLogger): boolean {
+  try {
+    const restartLog = logger.path.replace(/telegram-bot\.log$/, 'harness-restart.log')
+    const fd = openSync(restartLog, 'a', 0o600)
+    // Re-enter through pnpm, exactly like the original `pnpm dsh web` launch.
+    // Running the raw Node entry skips pnpm's module-resolution setup and can
+    // load a different @deepseek-ai/cordis copy.
+    const pnpm = process.env.npm_execpath
+    const command = pnpm === undefined
+      ? ['pnpm', 'dsh', 'web', '--no-open']
+      : /\.(?:mjs|cjs|js)$/.test(pnpm)
+        ? [process.execPath, pnpm, 'dsh', 'web', '--no-open']
+        : [pnpm, 'dsh', 'web', '--no-open']
+    const child = spawn(
+      '/bin/bash',
+      ['-c', 'sleep 2; exec "$@"', 'dsh-restart', ...command],
+      {
+        cwd: process.cwd(),
+        env: process.env,
+        detached: true,
+        stdio: ['ignore', fd, fd],
+      },
+    )
+    child.unref()
+    logger.warn('restart', 'restarting the Harness process', {
+      pid: process.pid,
+      ...(child.pid === undefined ? {} : { childPid: child.pid }),
+    })
+    setTimeout(() => process.exit(0), 1_000)
+    return true
+  } catch (error: unknown) {
+    logger.error('restart-failed', messageOf(error))
+    return false
+  }
+}
+
+function buildApprovalView(
+  request: ApprovalRequest,
+  token: string,
+  locale: Locale,
+): { html: string; text: string; keyboard: InlineKeyboard } {
+  const reason = request.reason === undefined ? '' : `<p>${escapeHtml(request.reason)}</p>`
+  const html = [
+    `<h2>${escapeHtml(t(locale, 'approvalTitle'))}</h2>`,
+    `<p><b>${escapeHtml(locale === 'ru' ? 'Инструмент' : 'Tool')}:</b> ${escapeHtml(request.toolName)}</p>`,
+    reason,
+    `<tg-button-row align="left"><tg-button type="callback_data" style="success" data="ap:${token}:a">${escapeHtml(t(locale, 'approvalAllow'))}</tg-button><tg-button type="callback_data" style="danger" data="ap:${token}:r">${escapeHtml(t(locale, 'approvalDeny'))}</tg-button></tg-button-row>`,
+  ].join('\n')
+  const text = [
+    t(locale, 'approvalTitle'),
+    `${locale === 'ru' ? 'Инструмент' : 'Tool'}: ${request.toolName}`,
+    ...(request.reason === undefined ? [] : [request.reason]),
+  ].join('\n')
+  const keyboard = new InlineKeyboard()
+    .text(t(locale, 'approvalAllow'), `ap:${token}:a`)
+    .text(t(locale, 'approvalDeny'), `ap:${token}:r`)
+  return { html, text, keyboard }
+}
+
+function buildQuestionsView(
+  request: AskQuestionRequest,
+  token: string,
+  locale: Locale,
+  answers: ReadonlyMap<number, string> = new Map(),
+): { html: string; text: string; keyboard: InlineKeyboard } {
+  const html: string[] = [`<h2>${escapeHtml(t(locale, 'questionTitle'))}</h2>`]
+  const text: string[] = [t(locale, 'questionTitle')]
+  const keyboard = new InlineKeyboard()
+  request.questions.forEach((question, questionIndex) => {
+    html.push(`<h3>${escapeHtml(question.header ?? question.question)}</h3>`)
+    html.push(`<p>${escapeHtml(question.question)}</p>`)
+    if (question.detail !== undefined) html.push(`<p>${escapeHtml(question.detail)}</p>`)
+    text.push('', question.question)
+    if (question.detail !== undefined) text.push(question.detail)
+    const buttons: string[] = []
+    question.options?.forEach((option, optionIndex) => {
+      const selected = answers.get(questionIndex) === option.label
+      const label = `${selected ? '✓ ' : ''}${option.label}`
+      const data = `q:${token}:${questionIndex}:${optionIndex}`
+      buttons.push(`<tg-button type="callback_data" style="${selected ? 'success' : 'primary'}" data="${data}">${escapeHtml(label)}</tg-button>`)
+      keyboard.text(label, data).row()
+    })
+    if (buttons.length > 0) {
+      for (let index = 0; index < buttons.length; index += 3) {
+        html.push(`<tg-button-row align="left">${buttons.slice(index, index + 3).join('')}</tg-button-row>`)
+      }
+    }
+    question.options?.forEach(option => text.push(`• ${option.label}`))
+  })
+  return { html: html.join('\n'), text: text.join('\n'), keyboard }
+}
+
+async function handleApproval(
+  runtime: BotRuntime,
+  request: ApprovalRequest,
+  next: () => Promise<ApprovalOutcome>,
+): Promise<ApprovalOutcome> {
+  if (request.signal?.aborted === true) return 'cancelled'
+  const chatIdRaw = chatForSession(runtime, request.agent.session.id)
+  if (chatIdRaw === undefined) return next()
+  const chatId = Number(chatIdRaw)
+  if (!Number.isSafeInteger(chatId)) return next()
+  const binding = runtime.store.get(chatIdRaw)
+  const locale = binding?.locale ?? 'ru'
+  const token = randomUUID().slice(0, 8)
+  const messageId = await sendRich(runtime, chatId, buildApprovalView(request, token, locale), binding?.sound === false)
+  if (messageId === undefined) return next()
+
+  return await new Promise<ApprovalOutcome>((resolve) => {
+    let settled = false
+    let timer: ReturnType<typeof setTimeout>
+    const finish = (outcome: ApprovalOutcome): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      runtime.pendingApprovals.delete(token)
+      resolve(outcome)
+    }
+    timer = setTimeout(() => {
+      if (settled) return
+      const timeout = homeOnlyView(t(locale, 'approvalTimeout'), locale)
+      runtime.pendingApprovals.delete(token)
+      void editRich(runtime, chatId, messageId, timeout)
+      finish('unavailable')
+    }, 10 * 60 * 1_000)
+    runtime.pendingApprovals.set(token, { chatId, messageId, locale, finish })
+    request.signal?.addEventListener('abort', () => {
+      runtime.pendingApprovals.get(token)?.finish('cancelled')
+    }, { once: true })
+  })
+}
+
+async function handleQuestion(
+  runtime: BotRuntime,
+  request: AskQuestionRequest,
+  next: () => Promise<AskQuestionAnswer>,
+): Promise<AskQuestionAnswer> {
+  if (request.agent === undefined) return next()
+  if (request.questions.length === 0) return next()
+  if (request.questions.some(question => question.multiSelect === true
+    || question.options === undefined
+    || question.options.length === 0)) return next()
+  if (request.signal?.aborted === true) {
+    return { answers: request.questions.map(question => ({ id: question.id, selected: [] })) }
+  }
+  const chatIdRaw = chatForSession(runtime, request.agent.session.id)
+  if (chatIdRaw === undefined) return next()
+  const chatId = Number(chatIdRaw)
+  if (!Number.isSafeInteger(chatId)) return next()
+  const binding = runtime.store.get(chatIdRaw)
+  const locale = binding?.locale ?? 'ru'
+  const token = randomUUID().slice(0, 8)
+  const answers = new Map<number, string>()
+  const messageId = await sendRich(runtime, chatId, buildQuestionsView(request, token, locale), binding?.sound === false)
+  if (messageId === undefined) return next()
+
+  return await new Promise<AskQuestionAnswer>((resolve) => {
+    let settled = false
+    let timer: ReturnType<typeof setTimeout>
+    const skipped = (): AskQuestionAnswer => ({
+      answers: request.questions.map(question => ({ id: question.id, selected: [] })),
+    })
+    const finish = (answer: AskQuestionAnswer): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      runtime.pendingQuestions.delete(token)
+      resolve(answer)
+    }
+    timer = setTimeout(() => {
+      if (settled) return
+      const timeout = homeOnlyView(t(locale, 'questionTimeout'), locale)
+      runtime.pendingQuestions.delete(token)
+      void editRich(runtime, chatId, messageId, timeout)
+      finish(skipped())
+    }, 10 * 60 * 1_000)
+    runtime.pendingQuestions.set(token, { questions: request.questions, answers, chatId, messageId, locale, finish })
+    request.signal?.addEventListener('abort', () => {
+      runtime.pendingQuestions.get(token)?.finish(skipped())
+    }, { once: true })
+  })
+}
+
+function buildWorkspaceView(
+  workspaces: readonly Workspace[],
+  binding: ChatBinding | undefined,
+  locale: Locale,
+): { text: string; keyboard: InlineKeyboard } {
+  const list = workspaces.slice(0, 10)
+  const keyboard = new InlineKeyboard()
+  for (const workspace of list) {
+    const mark = binding?.activeWorkspaceId === workspace.id ? '✓ ' : ''
+    keyboard.text(`${mark}${truncate(workspace.title, 38)}`, `ws:${workspace.id}`).row()
+  }
+  keyboard.text(t(locale, 'refresh'), 'menu:refresh').row()
+  keyboard.text(t(locale, 'home'), 'menu:home')
+  const active = list.find(workspace => workspace.id === binding?.activeWorkspaceId)
+  const lines = [
+    `${locale === 'ru' ? 'Рабочих пространств' : 'Workspaces'}: ${workspaces.length}`,
+    ...(active === undefined ? [t(locale, 'choose')] : [`${t(locale, 'active')}: ${active.title}`]),
+    '',
+    t(locale, 'write'),
+  ]
+  return { text: lines.join('\n'), keyboard }
+}
+
+async function sendWorkspaceView(
+  grammyCtx: Context,
+  workspaces: readonly Workspace[],
+  store: BindingStore,
+  locale: Locale,
+): Promise<void> {
+  const chatId = grammyCtx.chat?.id
+  if (chatId === undefined) return
+  const view = buildWorkspaceView(workspaces, store.get(chatId), locale)
+  await grammyCtx.reply(view.text, { reply_markup: view.keyboard })
+}
+
+function buildMainMenu(
+  workspaces: readonly Workspace[],
+  state: MenuState,
+  locale: Locale,
+): { html: string; text: string; keyboard: InlineKeyboard } {
+  const binding = state.binding
+  const active = workspaces.find(workspace => workspace.id === binding?.activeWorkspaceId)
+  const hasWorkspace = active !== undefined
+  const hasSession = binding?.activeSessionId !== undefined
+  const balance = state.balance ?? '—'
+  const context = state.context ?? '—'
+  const workspaceLabel = active?.title ?? t(locale, 'notSelected')
+  const sessionLabel = hasSession
+    ? `${t(locale, 'session')} ${binding!.activeSessionId!.slice(0, 8)}`
+    : t(locale, 'notSelectedSession')
+  const soundLabel = state.sound ? t(locale, 'soundOn') : t(locale, 'soundOff')
+  const compactLabel = `${t(locale, 'compact')}${state.context === undefined ? '' : ` — ${state.context}`}`
+
+  const button = (label: string, data: string, style: string, enabled: boolean): string => enabled
+    ? `<tg-button type="callback_data" style="${style}" data="${data}">${escapeHtml(label)}</tg-button>`
+    : `<tg-button type="disabled" style="${style}">${escapeHtml(label)}</tg-button>`
+
+  const html = [
+    `<h1>${escapeHtml(balance)}</h1>`,
+    `<p><b>${escapeHtml(locale === 'ru' ? 'Пространство' : 'Workspace')}:</b> ${escapeHtml(workspaceLabel)}</p>`,
+    `<p><b>${escapeHtml(t(locale, 'session'))}:</b> ${escapeHtml(sessionLabel)}</p>`,
+    `<p><b>${escapeHtml(t(locale, 'context'))}:</b> ${escapeHtml(context)}</p>`,
+    `<tg-button-row align="left">${button(t(locale, 'workspaces'), 'menu:workspaces', 'primary', true)}${button(t(locale, 'sessions'), 'menu:sessions', 'primary', hasWorkspace)}</tg-button-row>`,
+    `<tg-button-row align="left">${button(t(locale, 'newSession'), 'new', 'success', true)}${button(compactLabel, 'menu:compact', 'danger', hasSession)}</tg-button-row>`,
+    `<tg-button-row align="left">${button(soundLabel, 'menu:sound', state.sound ? 'success' : 'link', true)}${button(t(locale, 'stop'), 'menu:stop', 'danger', hasSession)}</tg-button-row>`,
+  ].join('\n')
+
+  const text = [
+    balance,
+    `${locale === 'ru' ? 'Пространство' : 'Workspace'}: ${workspaceLabel}`,
+    `${t(locale, 'session')}: ${sessionLabel}`,
+    `${t(locale, 'context')}: ${context}`,
+    '',
+  ].join('\n')
+
+  const keyboard = new InlineKeyboard()
+    .text(t(locale, 'workspaces'), 'menu:workspaces')
+    .text(t(locale, 'sessions'), 'menu:sessions').row()
+    .text(t(locale, 'newSession'), 'new')
+    .text(compactLabel, 'menu:compact').row()
+    .text(soundLabel, 'menu:sound')
+    .text(t(locale, 'stop'), 'menu:stop')
+
+  return { html, text, keyboard }
+}
+
+async function sendRich(
+  runtime: BotRuntime,
+  chatId: number,
+  view: { html: string; text: string; keyboard: InlineKeyboard },
+  silent = false,
+): Promise<number | undefined> {
+  if (runtime.rich) {
+    try {
+      const message = await runtime.bot.api.sendRichMessage(
+        chatId,
+        { html: view.html },
+        { disable_notification: silent },
+      )
+      return message.message_id
+    } catch (error: unknown) {
+      runtime.logger.warn('rich-send-failed', messageOf(error), { chatId })
+    }
+  }
+  try {
+    const message = await runtime.bot.api.sendMessage(chatId, view.text, {
+      reply_markup: view.keyboard,
+      disable_notification: silent,
+    })
+    return message.message_id
+  } catch (error: unknown) {
+    runtime.logger.error('send-failed', messageOf(error), { chatId })
+  }
+  try {
+    const message = await runtime.bot.api.sendMessage(chatId, view.text, { disable_notification: silent })
+    return message.message_id
+  } catch (error: unknown) {
+    runtime.logger.error('send-failed', messageOf(error), { chatId })
+    return undefined
+  }
+}
+
+async function editRich(
+  runtime: BotRuntime,
+  chatId: number,
+  messageId: number,
+  view: { html: string; text: string; keyboard: InlineKeyboard },
+): Promise<void> {
+  if (runtime.rich) {
+    try {
+      await runtime.bot.api.editMessageText(chatId, messageId, { html: view.html })
+      return
+    } catch (error: unknown) {
+      runtime.logger.warn('rich-edit-failed', messageOf(error), { chatId })
+    }
+  }
+  try {
+    await runtime.bot.api.editMessageText(chatId, messageId, view.text, { reply_markup: view.keyboard })
+    return
+  } catch (error: unknown) {
+    runtime.logger.warn('menu-edit-failed', messageOf(error), { chatId })
+  }
+  await sendRich(runtime, chatId, view)
+}
+
+async function sendPlain(runtime: BotRuntime, chatId: number, text: string, silent = false): Promise<void> {
+  try {
+    await runtime.bot.api.sendMessage(chatId, text, { disable_notification: silent })
+  } catch (error: unknown) {
+    runtime.logger.error('send-failed', messageOf(error), { chatId })
+  }
+}
+
+async function sendMainMenu(
+  runtime: BotRuntime,
+  chatId: number,
+  locale: Locale,
+  editMessageId?: number,
+): Promise<void> {
+  const state = await getMenuState(runtime, chatId, locale)
+  const view = buildMainMenu(runtime.workspaces.list(), state, locale)
+  if (editMessageId !== undefined) await editRich(runtime, chatId, editMessageId, view)
+  else await sendRich(runtime, chatId, view)
+}
+
+async function sendBootGreeting(runtime: BotRuntime): Promise<void> {
+  // The greeting marks a fresh Host start, not an HMR reload of this plugin.
+  if (process.uptime() > 180) return
+  const adminUserId = runtime.adminUserId
+  if (adminUserId === undefined) return
+  const binding = runtime.store.get(adminUserId)
+  const locale = binding?.locale ?? 'ru'
+  const view = {
+    html: [
+      `<h2>${escapeHtml(t(locale, 'onlineTitle'))}</h2>`,
+      `<p>${escapeHtml(t(locale, 'onlineText'))}</p>`,
+      `<tg-button-row align="left"><tg-button type="callback_data" style="primary" data="menu:home">${escapeHtml(t(locale, 'openMenu'))}</tg-button></tg-button-row>`,
+    ].join('\n'),
+    text: `${t(locale, 'onlineTitle')}\n${t(locale, 'onlineText')}`,
+    keyboard: new InlineKeyboard().text(t(locale, 'openMenu'), 'menu:home'),
+  }
+  await sendRich(runtime, adminUserId, view, binding?.sound === false)
+}
+
+function buildStopView(locale: Locale): { html: string; text: string; keyboard: InlineKeyboard } {
+  const html = [
+    `<h2>${escapeHtml(t(locale, 'stopConfirmTitle'))}</h2>`,
+    `<p>${escapeHtml(t(locale, 'stopConfirmText'))}</p>`,
+    `<tg-button-row align="left"><tg-button type="callback_data" style="danger" data="stop:yes">${escapeHtml(t(locale, 'stopYes'))}</tg-button><tg-button type="callback_data" style="link" data="menu:home">${escapeHtml(t(locale, 'back'))}</tg-button></tg-button-row>`,
+  ].join('\n')
+  const text = [t(locale, 'stopConfirmTitle'), t(locale, 'stopConfirmText')].join('\n')
+  const keyboard = new InlineKeyboard()
+    .text(t(locale, 'stopYes'), 'stop:yes')
+    .text(t(locale, 'back'), 'menu:home')
+  return { html, text, keyboard }
+}
+
+function buildCompactView(
+  state: MenuState,
+  locale: Locale,
+): { html: string; text: string; keyboard: InlineKeyboard } {
+  const context = state.context ?? '—'
+  const html = [
+    `<h2>${escapeHtml(t(locale, 'compactHistory'))}</h2>`,
+    `<p><b>${escapeHtml(t(locale, 'context'))}:</b> ${escapeHtml(context)}</p>`,
+    `<p>${escapeHtml(t(locale, 'compactConfirm'))}</p>`,
+    `<tg-button-row align="left"><tg-button type="callback_data" style="danger" data="compact:yes">${escapeHtml(t(locale, 'compact'))}</tg-button><tg-button type="callback_data" style="link" data="menu:home">${escapeHtml(t(locale, 'back'))}</tg-button></tg-button-row>`,
+  ].join('\n')
+  const text = [
+    t(locale, 'compactHistory'),
+    `${t(locale, 'context')}: ${context}`,
+    t(locale, 'compactConfirm'),
+  ].join('\n')
+  const keyboard = new InlineKeyboard().text(t(locale, 'compact'), 'compact:yes').text(t(locale, 'back'), 'menu:home')
+  return { html, text, keyboard }
+}
+
+function sessionTitle(session: SessionSummary, locale: Locale): string {
+  if (session.blank) return t(locale, 'newSessionTitle')
+  const title = session.projections?.values?.title
+  if (typeof title === 'string' && title.trim().length > 0) return truncate(title.trim(), 48)
+  return `${t(locale, 'session')} ${session.sessionId.slice(0, 8)}`
+}
+
+async function listSessions(runtime: BotRuntime, workspace: Workspace): Promise<SessionSummary[]> {
+  const archived = new Set(runtime.workspaces.archivedSessionIds)
+  const fallback = (): SessionSummary[] => workspace.sessionIds
+    .filter(id => !archived.has(id))
+    .map(id => ({ sessionId: id, updatedAt: 0, running: false, blank: false }))
+  try {
+    const value = await runtime.sessions.list({}, AbortSignal.timeout(10_000))
+    const items = value.items
+      .filter(item => item.origin !== 'subagent' && !archived.has(item.sessionId) && workspace.sessionIds.includes(item.sessionId))
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+    return items.length > 0 ? items : fallback()
+  } catch (error: unknown) {
+    runtime.logger.warn('session-list-failed', messageOf(error), { workspaceId: workspace.id })
+    return fallback()
+  }
+}
+
+function buildSessionsView(
+  workspace: Workspace,
+  sessions: readonly SessionSummary[],
+  locale: Locale,
+): { text: string; keyboard: InlineKeyboard } {
+  const keyboard = new InlineKeyboard()
+  for (const session of sessions.slice(0, 8)) {
+    const mark = session.running ? '🟢' : '⚪'
+    keyboard.text(`${mark} ${truncate(sessionTitle(session, locale), 34)}`, `s:${session.sessionId}`).row()
+  }
+  keyboard.text(t(locale, 'newSession'), 'new').row()
+  keyboard.text(t(locale, 'backToWorkspaces'), 'menu:workspaces')
+  return {
+    text: `${workspace.title}\n${sessions.length === 0 ? t(locale, 'noSessions') : t(locale, 'selectSession')}`,
+    keyboard,
+  }
+}
+
+function buildOpenedView(
+  workspace: Workspace,
+  title: string,
+  locale: Locale,
+): { text: string; keyboard: InlineKeyboard } {
+  const keyboard = new InlineKeyboard()
+    .text(t(locale, 'sessions'), 'menu:sessions').row()
+    .text(t(locale, 'newSession'), 'new').row()
+    .text(t(locale, 'backToWorkspaces'), 'menu:workspaces')
+  return {
+    text: `${t(locale, 'opened')}: ${workspace.title}\n${title}\n\n${t(locale, 'write')}`,
+    keyboard,
+  }
+}
+
+async function submitPrompt(
+  runtime: BotRuntime,
+  chatId: number,
+  sessionId: string,
+  prompt: PendingPrompt,
+  locale: Locale,
+): Promise<void> {
+  runtime.sessionChats.set(sessionId, chatId)
+  runtime.logger.info('session-tracked', 'session routed to chat', { chatId, sessionId })
+  await ensureProgress(runtime, chatId, sessionId, t(locale, 'thinking'))
+  const requestId = `telegram:${chatId}:${prompt.messageId}`
+  try {
+    await runtime.sessions.prompt(
+      { requestId, sessionId, mode: 'queue', content: [{ type: 'text', text: prompt.text }] },
+      AbortSignal.timeout(20_000),
+    )
+    runtime.logger.info('prompt-accepted', 'prompt accepted', {
+      chatId,
+      sessionId,
+      textLength: prompt.text.length,
+    })
+  } catch (error: unknown) {
+    runtime.logger.error('prompt-failed', messageOf(error), {
+      chatId,
+      sessionId,
+      ...(codeOf(error) === undefined ? {} : { code: codeOf(error) }),
+    })
+    const line = `⚠️ ${errorText(locale, error)}`
+    if (runtime.progress.has(sessionId)) await editProgress(runtime, sessionId, line, true)
+    else await runtime.bot.api.sendMessage(chatId, line).catch(() => undefined)
+    clearProgress(runtime, sessionId)
+    runtime.sessionChats.delete(sessionId)
+  }
+}
+
+async function activateSession(
+  runtime: BotRuntime,
+  chatId: number,
+  userId: number,
+  workspace: Workspace,
+  sessionId: string,
+  title: string,
+  locale: Locale,
+  prompt?: PendingPrompt,
+): Promise<{ text: string; keyboard: InlineKeyboard }> {
+  await runtime.store.set({
+    chatId: String(chatId),
+    userId,
+    activeWorkspaceId: workspace.id,
+    activeSessionId: sessionId,
+    locale,
+    updatedAt: Date.now(),
+  })
+  runtime.pendingPrompt.delete(chatId)
+  const view = buildOpenedView(workspace, title, locale)
+  if (prompt !== undefined) await submitPrompt(runtime, chatId, sessionId, prompt, locale)
+  return view
+}
+
+async function chooseWorkspace(
+  runtime: BotRuntime,
+  chatId: number,
+  userId: number,
+  workspace: Workspace,
+  locale: Locale,
+): Promise<{ text: string; keyboard: InlineKeyboard }> {
+  const sessions = await listSessions(runtime, workspace)
+  if (sessions.length === 1) {
+    const only = sessions[0]!
+    return activateSession(runtime, chatId, userId, workspace, only.sessionId, sessionTitle(only, locale), locale)
+  }
+  await runtime.store.set({
+    chatId: String(chatId),
+    userId,
+    activeWorkspaceId: workspace.id,
+    locale,
+    updatedAt: Date.now(),
+  })
+  runtime.pendingPrompt.delete(chatId)
+  return buildSessionsView(workspace, sessions, locale)
+}
+
+async function createSessionForWorkspace(
+  runtime: BotRuntime,
+  chatId: number,
+  userId: number,
+  workspace: Workspace,
+  locale: Locale,
+  prompt?: PendingPrompt,
+): Promise<{ text: string; keyboard: InlineKeyboard }> {
+  const created = await runtime.sessions.create({ workspaceId: workspace.id })
+  return activateSession(
+    runtime,
+    chatId,
+    userId,
+    workspace,
+    created.sessionId,
+    t(locale, 'newSessionTitle'),
+    locale,
+    prompt,
+  )
+}
+
+async function editOrReply(grammyCtx: Context, text: string, keyboard: InlineKeyboard): Promise<void> {
+  try {
+    await grammyCtx.editMessageText(text, { reply_markup: keyboard })
+  } catch {
+    await grammyCtx.reply(text, { reply_markup: keyboard }).catch(() => undefined)
+  }
+}
+
+async function ensureProgress(runtime: BotRuntime, chatId: number, sessionId: string, text: string): Promise<void> {
+  if (runtime.progress.has(sessionId)) return
+  const silent = runtime.store.get(String(chatId))?.sound === false
+  try {
+    const message = await runtime.bot.api.sendMessage(chatId, text, { disable_notification: silent })
+    runtime.progress.set(sessionId, { chatId, messageId: message.message_id, lastEditAt: Date.now() })
+  } catch (error: unknown) {
+    runtime.logger.warn('progress-send-failed', messageOf(error), { chatId, sessionId })
+  }
+}
+
+async function editProgress(
+  runtime: BotRuntime,
+  sessionId: string,
+  text: string,
+  force: boolean,
+): Promise<void> {
+  const state = runtime.progress.get(sessionId)
+  if (state === undefined) return
+  const now = Date.now()
+  if (state.timer !== undefined) {
+    clearTimeout(state.timer)
+    state.timer = undefined
+  }
+  if (!force && now - state.lastEditAt < 1_500) {
+    // Keep the newest stage instead of dropping it; the timer applies it once
+    // the edit throttle has elapsed.
+    state.pendingText = text
+    state.timer = setTimeout(() => {
+      state.timer = undefined
+      const pending = state.pendingText
+      state.pendingText = undefined
+      if (pending !== undefined) void editProgress(runtime, sessionId, pending, true)
+    }, 1_500 - (now - state.lastEditAt))
+    return
+  }
+  state.lastEditAt = now
+  state.pendingText = undefined
+  try {
+    await runtime.bot.api.editMessageText(state.chatId, state.messageId, text)
+  } catch (error: unknown) {
+    const telegram = telegramErrorOf(error)
+    if (telegram.description?.includes('message is not modified') === true) return
+    runtime.logger.warn('progress-edit-failed', messageOf(error), { sessionId })
+  }
+}
+
+function clearProgress(runtime: BotRuntime, sessionId: string): void {
+  const state = runtime.progress.get(sessionId)
+  if (state?.timer !== undefined) clearTimeout(state.timer)
+  runtime.progress.delete(sessionId)
+}
+
+async function sendText(runtime: BotRuntime, chatId: number, text: string, silent = false): Promise<void> {
+  for (const part of splitText(text, 15_000)) {
+    if (runtime.rich) {
+      try {
+        await runtime.bot.api.sendRichMessage(chatId, { markdown: part }, { disable_notification: silent })
+        continue
+      } catch (error: unknown) {
+        runtime.logger.warn('rich-send-failed', messageOf(error), { chatId, chars: part.length })
+      }
+      try {
+        const html = `<p>${escapeHtml(part).replaceAll('\n', '<br>')}</p>`
+        await runtime.bot.api.sendRichMessage(chatId, { html }, { disable_notification: silent })
+        continue
+      } catch (error: unknown) {
+        runtime.logger.warn('rich-html-send-failed', messageOf(error), { chatId, chars: part.length })
+      }
+    }
+    for (const plain of splitText(part, 3_800)) {
+      try {
+        await runtime.bot.api.sendMessage(chatId, plain, { disable_notification: silent })
+      } catch (error: unknown) {
+        runtime.logger.error('send-failed', messageOf(error), { chatId, chars: plain.length })
+      }
+    }
+  }
+}
+
+function assistantText(event: DshSessionEvent): string {
+  const data = asRecord(event.data)
+  const message = asRecord(data?.['message'])
+  const content = message?.['content']
+  if (!Array.isArray(content)) return ''
+  return content
+    .map(block => asRecord(block))
+    .filter((block): block is Record<string, unknown> => block !== undefined)
+    .filter(block => block['type'] === 'text' && typeof block['text'] === 'string')
+    .map(block => block['text'] as string)
+    .join('\n\n')
+    .trim()
+}
+
+function turnEndText(event: DshSessionEvent, locale: Locale): string {
+  const data = asRecord(event.data)
+  const reason = asRecord(data?.['reason'])
+  const kind = typeof reason?.['kind'] === 'string' ? reason['kind'] : 'error'
+  switch (kind) {
+    case 'completed': return t(locale, 'done')
+    case 'aborted': return t(locale, 'stopped')
+    case 'max-tokens': return t(locale, 'maxTokens')
+    case 'interrupted': return t(locale, 'interrupted')
+    case 'blocked': return t(locale, 'blocked')
+    default: return t(locale, 'error')
+  }
+}
+
+/**
+ * Resolve the Telegram chat that should see a Session's events. The active
+ * binding is authoritative, but a Session prompted from Telegram stays routed
+ * after the user switches to another workspace or session, so its progress and
+ * final answer keep arriving in parallel.
+ */
+function chatForSession(runtime: BotRuntime, sessionId: string): string | undefined {
+  const tracked = runtime.sessionChats.get(sessionId)
+  if (tracked !== undefined) return String(tracked)
+  return runtime.store.sessionChat(sessionId)
+}
+
+async function handleSessionEvent(runtime: BotRuntime, session: DshSession, event: DshSessionEvent): Promise<void> {
+  if (session.header.origin === 'subagent') return
+  const chatIdRaw = chatForSession(runtime, session.id)
+  if (chatIdRaw === undefined) return
+  const chatId = Number(chatIdRaw)
+  if (!Number.isSafeInteger(chatId)) return
+  const binding = runtime.store.get(chatIdRaw)
+  const locale = binding?.locale ?? 'ru'
+  const silent = binding?.sound === false
+
+  switch (event.type) {
+    case 'turn/start':
+      runtime.logger.info('turn-start', 'session turn started', {
+        chatId,
+        sessionId: session.id,
+        active: binding?.activeSessionId === session.id,
+      })
+      await ensureProgress(runtime, chatId, session.id, t(locale, 'thinking'))
+      break
+    case 'tool/call': {
+      const data = asRecord(event.data)
+      const name = typeof data?.['name'] === 'string' ? data['name'] : 'tool'
+      const detail = toolDetail(data?.['arguments'])
+      const label = detail === undefined ? `🔧 ${name}` : `🔧 ${name}: ${truncate(detail.split('\n')[0] ?? detail, 60)}`
+      await editProgress(runtime, session.id, label, false)
+      break
+    }
+    case 'assistant/message': {
+      const text = assistantText(event)
+      if (text.length === 0) break
+      await editProgress(runtime, session.id, t(locale, 'writing'), false)
+      await sendText(runtime, chatId, text, silent)
+      break
+    }
+    case 'turn/end': {
+      await editProgress(runtime, session.id, turnEndText(event, locale), true)
+      clearProgress(runtime, session.id)
+      runtime.sessionChats.delete(session.id)
+      void maybeWarnLowBalance(runtime, chatId, locale, silent)
+      break
+    }
+    default:
+      break
+  }
+}
+
+function errorText(locale: Locale, error: unknown): string {
+  const code = codeOf(error)
+  if (code === 'session/writer-held') return t(locale, 'busy')
+  if (code === 'session/not-found') return t(locale, 'sessionMissing')
+  if (code === 'workspace/not-found') return t(locale, 'workspaceMissing')
+  return messageOf(error)
+}
+
+async function startPolling(bot: Bot, logger: PluginLogger, signal: AbortSignal): Promise<void> {
+  let attempt = 0
+  while (!signal.aborted) {
+    try {
+      await bot.start({
+        allowed_updates: ['message', 'callback_query'],
+        drop_pending_updates: true,
+        onStart: info => logger.info('polling', `polling as @${info.username}`, { attempt: attempt + 1 }),
+      })
+      return
+    } catch (error: unknown) {
+      if (signal.aborted) return
+      const telegram = telegramErrorOf(error)
+      if (telegram.error_code === 401) {
+        logger.error('polling-unauthorized', 'Telegram rejected the bot token; update credentials and restart the Host')
+        return
+      }
+      attempt += 1
+      const delay = Math.min(60_000, 1_000 * 2 ** Math.min(attempt, 6))
+      logger.error('polling-failed', messageOf(error), {
+        attempt,
+        retryInMs: delay,
+        ...(telegram.error_code === undefined ? {} : { telegramCode: telegram.error_code }),
+      })
+      await sleep(delay, signal)
+    }
+  }
+}
+
+async function runBot(
+  ctx: HarnessContext,
+  config: Config,
+  workspaces: WorkspaceRegistry,
+  sessions: SessionController,
+  credentials: Credentials | undefined,
+  logger: PluginLogger,
+  signal: AbortSignal,
+  publish: (bot: Bot) => void,
+): Promise<void> {
+  logger.info('starting', 'resolving bot token')
+  const token = await resolveBotToken(ctx, config, credentials, signal)
+  if (signal.aborted) return
+  if (token === undefined) {
+    logger.warn('token-missing', 'Telegram bot token is not configured; open Plugins -> dsh-telegram-bot to set it')
+    return
+  }
+  const adminUserId = config.adminUserId ?? config.allowedUserIds?.[0]
+  const allowedUserIds = new Set(config.allowedUserIds ?? [])
+  if (adminUserId !== undefined) allowedUserIds.add(adminUserId)
+
+  const bot = new Bot(token, config.apiRoot === undefined ? undefined : { client: { apiRoot: config.apiRoot } })
+  publish(bot)
+  const store = await BindingStore.open(
+    ctx.get('storageDomain') as Parameters<typeof BindingStore.open>[0],
+    logger,
+  )
+  if (signal.aborted) {
+    await store.close()
+    return
+  }
+  const account = ctx.get('accountController') as AccountController | undefined
+  const tokenMeter = ctx.get('tokenMeter') as TokenMeter | undefined
+  const commands = ctx.get('commands') as CommandsService | undefined
+  const runtime: BotRuntime = {
+    bot,
+    store,
+    workspaces,
+    sessions,
+    account,
+    tokenMeter,
+    commands,
+    adminUserId,
+    allowedUserIds: [...allowedUserIds],
+    logger,
+    progress: new Map(),
+    sessionChats: new Map(),
+    queues: new Map(),
+    pendingPrompt: new Map(),
+    pendingApprovals: new Map(),
+    pendingQuestions: new Map(),
+    balanceCache: { at: 0 },
+    contextCache: new Map(),
+    lowBalanceWarnedAt: new Map(),
+    rich: config.rich !== false,
+    lowBalanceUsd: config.lowBalanceUsd ?? 1,
+  }
+  logger.info('bot-created', 'Telegram client created')
+
+  const disposers: Array<() => void> = []
+  disposers.push(ctx.on('session/event', (session, event) => {
+    void handleSessionEvent(runtime, session, event).catch((error: unknown) => {
+      logger.error('event-failed', messageOf(error), { sessionId: session.id, event: event.type })
+    })
+  }))
+  disposers.push(ctx.on('approval/request', (request, next) => handleApproval(runtime, request, next)))
+  disposers.push(ctx.on('user-questions/request', (request, next) => handleQuestion(runtime, request, next)))
+
+  // Log Telegram API failures once per method per 30 seconds; polling can
+  // otherwise flood the file during a network outage.
+  const lastApiError = new Map<string, number>()
+  bot.api.config.use(async (prev, method, payload, callSignal) => {
+    try {
+      return await prev(method, payload, callSignal)
+    } catch (error: unknown) {
+      const now = Date.now()
+      const last = lastApiError.get(method) ?? 0
+      if (now - last >= 30_000) {
+        lastApiError.set(method, now)
+        logger.error('telegram-api', messageOf(error), {
+          method,
+          ...(telegramErrorOf(error).error_code === undefined ? {} : { telegramCode: telegramErrorOf(error).error_code }),
+        })
+      }
+      throw error
+    }
+  })
+
+  const deniedUsers = new Set<number>()
+  bot.use(async (grammyCtx, next) => {
+    const userId = grammyCtx.from?.id
+    if (userId === undefined || !runtime.allowedUserIds.includes(userId)) {
+      if (userId !== undefined && !deniedUsers.has(userId)) {
+        deniedUsers.add(userId)
+        logger.warn('unauthorized', 'ignored an update from a user outside the allowlist', {
+          userId,
+          chatType: grammyCtx.chat?.type ?? 'unknown',
+        })
+      }
+      return
+    }
+    if (grammyCtx.chat?.type !== 'private') {
+      logger.warn('non-private', 'ignored an update from a non-private chat', {
+        userId,
+        chatType: grammyCtx.chat?.type ?? 'unknown',
+      })
+      return
+    }
+    await next()
+  })
+
+  bot.command('start', async grammyCtx => {
+    const locale = localeOf(grammyCtx.from?.language_code)
+    const chatId = grammyCtx.chat?.id
+    if (chatId === undefined) return
+    const binding = store.get(chatId)
+    if (binding !== undefined) {
+      await store.set({ ...binding, locale, updatedAt: Date.now() })
+    }
+    await sendMainMenu(runtime, chatId, locale)
+  })
+
+  bot.command('menu', async grammyCtx => {
+    const chatId = grammyCtx.chat?.id
+    if (chatId === undefined) return
+    const locale = localeOf(grammyCtx.from?.language_code)
+    await sendMainMenu(runtime, chatId, locale)
+  })
+
+  bot.command('new', async grammyCtx => {
+    const chatId = grammyCtx.chat?.id
+    const userId = grammyCtx.from?.id
+    if (chatId === undefined || userId === undefined) return
+    const locale = localeOf(grammyCtx.from?.language_code)
+    const binding = store.get(chatId)
+    const workspace = binding?.activeWorkspaceId === undefined ? undefined : workspaces.get(binding.activeWorkspaceId)
+    if (workspace === undefined) {
+      await sendWorkspaceView(grammyCtx, workspaces.list(), store, locale)
+      return
+    }
+    try {
+      const pending = runtime.pendingPrompt.get(chatId)
+      const view = await createSessionForWorkspace(runtime, chatId, userId, workspace, locale, pending)
+      await grammyCtx.reply(view.text, { reply_markup: view.keyboard })
+      logger.info('session-created', 'created a Session for the workspace', {
+        chatId,
+        workspaceId: workspace.id,
+      })
+    } catch (error: unknown) {
+      logger.error('session-create-failed', messageOf(error), { chatId, workspaceId: workspace.id })
+      await grammyCtx.reply(`⚠️ ${t(locale, 'createFailed')} ${errorText(locale, error)}`)
+    }
+  })
+
+  bot.command('stop', async grammyCtx => {
+    const chatId = grammyCtx.chat?.id
+    if (chatId === undefined) return
+    const locale = localeOf(grammyCtx.from?.language_code)
+    await grammyCtx.reply(await stopActive(runtime, chatId, locale))
+  })
+
+  bot.command('status', async grammyCtx => {
+    const chatId = grammyCtx.chat?.id
+    if (chatId === undefined) return
+    const locale = localeOf(grammyCtx.from?.language_code)
+    await grammyCtx.reply(await statusText(runtime, chatId, locale))
+  })
+
+  bot.command('compact', async grammyCtx => {
+    const chatId = grammyCtx.chat?.id
+    if (chatId === undefined) return
+    const locale = localeOf(grammyCtx.from?.language_code)
+    const binding = store.get(chatId)
+    if (binding?.activeSessionId === undefined) {
+      await grammyCtx.reply(t(locale, 'noActiveSession'))
+      return
+    }
+    await grammyCtx.reply(await runCompact(runtime, chatId, locale, binding.activeSessionId))
+    await sendMainMenu(runtime, chatId, locale)
+  })
+
+  bot.callbackQuery(/^ws:(.+)$/, async grammyCtx => {
+    const workspaceId = grammyCtx.match[1]
+    const chatId = grammyCtx.chat?.id
+    const userId = grammyCtx.from?.id
+    if (chatId === undefined || userId === undefined) return
+    const locale = localeOf(grammyCtx.from?.language_code)
+    const workspace = workspaces.get(workspaceId)
+    if (workspace === undefined) {
+      await grammyCtx.answerCallbackQuery({ text: t(locale, 'notFound') })
+      return
+    }
+    await grammyCtx.answerCallbackQuery({ text: t(locale, 'selected') }).catch(() => undefined)
+    logger.info('workspace-selected', 'workspace selected', { chatId, workspaceId: workspace.id })
+    const view = await chooseWorkspace(runtime, chatId, userId, workspace, locale)
+    await editOrReply(grammyCtx, view.text, view.keyboard)
+  })
+
+  bot.callbackQuery(/^s:(.+)$/, async grammyCtx => {
+    const sessionId = grammyCtx.match[1]
+    const chatId = grammyCtx.chat?.id
+    const userId = grammyCtx.from?.id
+    if (chatId === undefined || userId === undefined) return
+    const locale = localeOf(grammyCtx.from?.language_code)
+    const binding = store.get(chatId)
+    const workspace = binding?.activeWorkspaceId === undefined ? undefined : workspaces.get(binding.activeWorkspaceId)
+    if (workspace === undefined) {
+      await grammyCtx.answerCallbackQuery({ text: t(locale, 'workspaceMissing') })
+      return
+    }
+    const sessionsForWorkspace = await listSessions(runtime, workspace)
+    const session = sessionsForWorkspace.find(item => item.sessionId === sessionId)
+    if (session === undefined) {
+      await grammyCtx.answerCallbackQuery({ text: t(locale, 'sessionNotFound') })
+      return
+    }
+    const pending = runtime.pendingPrompt.get(chatId)
+    runtime.pendingPrompt.delete(chatId)
+    await grammyCtx.answerCallbackQuery({ text: t(locale, 'selected') }).catch(() => undefined)
+    const view = await activateSession(
+      runtime,
+      chatId,
+      userId,
+      workspace,
+      session.sessionId,
+      sessionTitle(session, locale),
+      locale,
+      pending,
+    )
+    await editOrReply(grammyCtx, view.text, view.keyboard)
+    logger.info('session-selected', 'session selected', {
+      chatId,
+      workspaceId: workspace.id,
+      sessionId: session.sessionId,
+    })
+  })
+
+  bot.callbackQuery('new', async grammyCtx => {
+    const chatId = grammyCtx.chat?.id
+    const userId = grammyCtx.from?.id
+    if (chatId === undefined || userId === undefined) return
+    const locale = localeOf(grammyCtx.from?.language_code)
+    const binding = store.get(chatId)
+    const workspace = binding?.activeWorkspaceId === undefined ? undefined : workspaces.get(binding.activeWorkspaceId)
+    if (workspace === undefined) {
+      await grammyCtx.answerCallbackQuery({ text: t(locale, 'choose') }).catch(() => undefined)
+      const view = buildWorkspaceView(workspaces.list(), store.get(chatId), locale)
+      await editOrReply(grammyCtx, view.text, view.keyboard)
+      return
+    }
+    await grammyCtx.answerCallbackQuery({ text: t(locale, 'selected') }).catch(() => undefined)
+    try {
+      const pending = runtime.pendingPrompt.get(chatId)
+      const view = await createSessionForWorkspace(runtime, chatId, userId, workspace, locale, pending)
+      await editOrReply(grammyCtx, view.text, view.keyboard)
+      logger.info('session-created', 'created a Session for the workspace', {
+        chatId,
+        workspaceId: workspace.id,
+      })
+    } catch (error: unknown) {
+      logger.error('session-create-failed', messageOf(error), { chatId, workspaceId: workspace.id })
+      await grammyCtx.reply(`⚠️ ${t(locale, 'createFailed')} ${errorText(locale, error)}`).catch(() => undefined)
+    }
+  })
+
+  bot.callbackQuery('menu:workspaces', async grammyCtx => {
+    const chatId = grammyCtx.chat?.id
+    if (chatId === undefined) return
+    const locale = localeOf(grammyCtx.from?.language_code)
+    await grammyCtx.answerCallbackQuery().catch(() => undefined)
+    const view = buildWorkspaceView(workspaces.list(), store.get(chatId), locale)
+    await editOrReply(grammyCtx, view.text, view.keyboard)
+  })
+
+  bot.callbackQuery('menu:sessions', async grammyCtx => {
+    const chatId = grammyCtx.chat?.id
+    if (chatId === undefined) return
+    const locale = localeOf(grammyCtx.from?.language_code)
+    const binding = store.get(chatId)
+    const workspace = binding?.activeWorkspaceId === undefined ? undefined : workspaces.get(binding.activeWorkspaceId)
+    await grammyCtx.answerCallbackQuery().catch(() => undefined)
+    if (workspace === undefined) {
+      const view = buildWorkspaceView(workspaces.list(), store.get(chatId), locale)
+      await editOrReply(grammyCtx, view.text, view.keyboard)
+      return
+    }
+    const sessionsForWorkspace = await listSessions(runtime, workspace)
+    const view = buildSessionsView(workspace, sessionsForWorkspace, locale)
+    await editOrReply(grammyCtx, view.text, view.keyboard)
+  })
+
+  bot.callbackQuery('menu:refresh', async grammyCtx => {
+    const chatId = grammyCtx.chat?.id
+    if (chatId === undefined) return
+    const locale = localeOf(grammyCtx.from?.language_code)
+    await grammyCtx.answerCallbackQuery().catch(() => undefined)
+    const view = buildWorkspaceView(workspaces.list(), store.get(chatId), locale)
+    await editOrReply(grammyCtx, view.text, view.keyboard)
+  })
+
+  bot.callbackQuery('menu:home', async grammyCtx => {
+    const chatId = grammyCtx.chat?.id
+    if (chatId === undefined) return
+    const locale = localeOf(grammyCtx.from?.language_code)
+    await grammyCtx.answerCallbackQuery().catch(() => undefined)
+    await sendMainMenu(runtime, chatId, locale, grammyCtx.callbackQuery?.message?.message_id)
+  })
+
+  bot.callbackQuery('menu:sound', async grammyCtx => {
+    const chatId = grammyCtx.chat?.id
+    const userId = grammyCtx.from?.id
+    if (chatId === undefined || userId === undefined) return
+    const locale = localeOf(grammyCtx.from?.language_code)
+    const binding = store.get(chatId)
+    const sound = binding?.sound === false
+    const next: ChatBinding = binding === undefined
+      ? { chatId: String(chatId), userId, sound, updatedAt: Date.now() }
+      : { ...binding, sound, updatedAt: Date.now() }
+    await store.set(next)
+    await grammyCtx.answerCallbackQuery({ text: sound ? t(locale, 'soundOn') : t(locale, 'soundOff') }).catch(() => undefined)
+    await sendMainMenu(runtime, chatId, locale, grammyCtx.callbackQuery?.message?.message_id)
+  })
+
+  bot.callbackQuery('menu:stop', async grammyCtx => {
+    const chatId = grammyCtx.chat?.id
+    if (chatId === undefined) return
+    const locale = localeOf(grammyCtx.from?.language_code)
+    await grammyCtx.answerCallbackQuery().catch(() => undefined)
+    const view = buildStopView(locale)
+    const messageId = grammyCtx.callbackQuery?.message?.message_id
+    if (messageId !== undefined) await editRich(runtime, chatId, messageId, view)
+    else await sendRich(runtime, chatId, view)
+  })
+
+  bot.callbackQuery('stop:yes', async grammyCtx => {
+    const chatId = grammyCtx.chat?.id
+    if (chatId === undefined) return
+    const locale = localeOf(grammyCtx.from?.language_code)
+    const text = await stopActive(runtime, chatId, locale)
+    await grammyCtx.answerCallbackQuery({ text: truncate(text, 180) }).catch(() => undefined)
+    await sendMainMenu(runtime, chatId, locale, grammyCtx.callbackQuery?.message?.message_id)
+  })
+
+  bot.callbackQuery('menu:compact', async grammyCtx => {
+    const chatId = grammyCtx.chat?.id
+    if (chatId === undefined) return
+    const locale = localeOf(grammyCtx.from?.language_code)
+    const binding = store.get(chatId)
+    if (binding?.activeSessionId === undefined) {
+      await grammyCtx.answerCallbackQuery({ text: t(locale, 'noActiveSession') }).catch(() => undefined)
+      return
+    }
+    await grammyCtx.answerCallbackQuery().catch(() => undefined)
+    const state = await getMenuState(runtime, chatId, locale)
+    const view = buildCompactView(state, locale)
+    const messageId = grammyCtx.callbackQuery?.message?.message_id
+    if (messageId !== undefined) await editRich(runtime, chatId, messageId, view)
+    else await sendRich(runtime, chatId, view)
+  })
+
+  bot.callbackQuery('compact:yes', async grammyCtx => {
+    const chatId = grammyCtx.chat?.id
+    if (chatId === undefined) return
+    const locale = localeOf(grammyCtx.from?.language_code)
+    const binding = store.get(chatId)
+    if (binding?.activeSessionId === undefined) {
+      await grammyCtx.answerCallbackQuery({ text: t(locale, 'noActiveSession') }).catch(() => undefined)
+      return
+    }
+    await grammyCtx.answerCallbackQuery({ text: t(locale, 'compact') }).catch(() => undefined)
+    const text = await runCompact(runtime, chatId, locale, binding.activeSessionId)
+    const view = {
+      html: `<h2>${escapeHtml(t(locale, 'compactHistory'))}</h2><p>${escapeHtml(text)}</p><tg-button-row align="left"><tg-button type="callback_data" style="primary" data="menu:home">${escapeHtml(t(locale, 'home'))}</tg-button></tg-button-row>`,
+      text,
+      keyboard: new InlineKeyboard().text(t(locale, 'home'), 'menu:home'),
+    }
+    const messageId = grammyCtx.callbackQuery?.message?.message_id
+    if (messageId !== undefined) await editRich(runtime, chatId, messageId, view)
+    else await sendRich(runtime, chatId, view)
+  })
+
+  bot.callbackQuery('admin:home', async grammyCtx => {
+    const chatId = grammyCtx.chat?.id
+    if (chatId === undefined) return
+    const locale = localeOf(grammyCtx.from?.language_code)
+    if (runtime.adminUserId === undefined || grammyCtx.from?.id !== runtime.adminUserId) {
+      await grammyCtx.answerCallbackQuery({ text: t(locale, 'accessDenied') }).catch(() => undefined)
+      return
+    }
+    await grammyCtx.answerCallbackQuery().catch(() => undefined)
+    const messageId = grammyCtx.callbackQuery?.message?.message_id
+    if (messageId !== undefined) await editRich(runtime, chatId, messageId, buildAdminView(locale))
+    else await sendRich(runtime, chatId, buildAdminView(locale))
+  })
+
+  bot.callbackQuery('admin:logs', async grammyCtx => {
+    const locale = localeOf(grammyCtx.from?.language_code)
+    if (runtime.adminUserId === undefined || grammyCtx.from?.id !== runtime.adminUserId) {
+      await grammyCtx.answerCallbackQuery({ text: t(locale, 'accessDenied') }).catch(() => undefined)
+      return
+    }
+    await grammyCtx.answerCallbackQuery().catch(() => undefined)
+    await sendLogs(grammyCtx, locale, logger)
+  })
+
+  bot.callbackQuery('admin:restart', async grammyCtx => {
+    const chatId = grammyCtx.chat?.id
+    if (chatId === undefined) return
+    const locale = localeOf(grammyCtx.from?.language_code)
+    if (runtime.adminUserId === undefined || grammyCtx.from?.id !== runtime.adminUserId) {
+      await grammyCtx.answerCallbackQuery({ text: t(locale, 'accessDenied') }).catch(() => undefined)
+      return
+    }
+    await grammyCtx.answerCallbackQuery().catch(() => undefined)
+    const messageId = grammyCtx.callbackQuery?.message?.message_id
+    if (messageId !== undefined) await editRich(runtime, chatId, messageId, buildRestartView(locale))
+    else await sendRich(runtime, chatId, buildRestartView(locale))
+  })
+
+  bot.callbackQuery('admin:restart:yes', async grammyCtx => {
+    const chatId = grammyCtx.chat?.id
+    if (chatId === undefined) return
+    const locale = localeOf(grammyCtx.from?.language_code)
+    if (runtime.adminUserId === undefined || grammyCtx.from?.id !== runtime.adminUserId) {
+      await grammyCtx.answerCallbackQuery({ text: t(locale, 'accessDenied') }).catch(() => undefined)
+      return
+    }
+    await grammyCtx.answerCallbackQuery({ text: t(locale, 'restarting') }).catch(() => undefined)
+    const messageId = grammyCtx.callbackQuery?.message?.message_id
+    const view = homeOnlyView(t(locale, 'restartDone'), locale)
+    if (messageId !== undefined) await editRich(runtime, chatId, messageId, view)
+    else await sendRich(runtime, chatId, view)
+    if (!restartHarness(logger)) {
+      await sendPlain(runtime, chatId, `⚠️ ${t(locale, 'error')}`)
+    }
+  })
+
+  bot.callbackQuery(/^ap:([^:]+):(a|r)$/, async grammyCtx => {
+    const token = grammyCtx.match[1]
+    const decision = grammyCtx.match[2]
+    const pending = runtime.pendingApprovals.get(token)
+    const locale = pending?.locale ?? localeOf(grammyCtx.from?.language_code)
+    if (pending === undefined) {
+      await grammyCtx.answerCallbackQuery({ text: t(locale, 'notFound') }).catch(() => undefined)
+      return
+    }
+    const text = decision === 'a' ? t(locale, 'approvalAllowed') : t(locale, 'approvalRejected')
+    await grammyCtx.answerCallbackQuery({ text }).catch(() => undefined)
+    pending.finish(decision === 'a' ? 'allowed-once' : 'rejected')
+    await editRich(runtime, pending.chatId, pending.messageId, homeOnlyView(text, locale))
+  })
+
+  bot.callbackQuery(/^q:([^:]+):(\d+):(\d+)$/, async grammyCtx => {
+    const token = grammyCtx.match[1]
+    const questionIndex = Number(grammyCtx.match[2])
+    const optionIndex = Number(grammyCtx.match[3])
+    const pending = runtime.pendingQuestions.get(token)
+    const locale = pending?.locale ?? localeOf(grammyCtx.from?.language_code)
+    if (pending === undefined) {
+      await grammyCtx.answerCallbackQuery({ text: t(locale, 'notFound') }).catch(() => undefined)
+      return
+    }
+    const question = pending.questions[questionIndex]
+    const option = question?.options?.[optionIndex]
+    if (question === undefined || option === undefined) {
+      await grammyCtx.answerCallbackQuery({ text: t(locale, 'notFound') }).catch(() => undefined)
+      return
+    }
+    pending.answers.set(questionIndex, option.label)
+    await grammyCtx.answerCallbackQuery({
+      text: truncate(`${t(locale, 'questionSelected')}: ${option.label}`, 180),
+    }).catch(() => undefined)
+    const allAnswered = pending.questions.every((_, index) => pending.answers.has(index))
+    if (allAnswered) {
+      const answer: AskQuestionAnswer = {
+        answers: pending.questions.map((item, index) => ({
+          id: item.id,
+          selected: [pending.answers.get(index)!],
+        })),
+      }
+      pending.finish(answer)
+      const text = pending.questions
+        .map((item, index) => `${item.question}: ${pending.answers.get(index) ?? ''}`)
+        .join('\n')
+      await editRich(runtime, pending.chatId, pending.messageId, homeOnlyView(text, locale))
+      return
+    }
+    const view = buildQuestionsView({ questions: pending.questions }, token, locale, pending.answers)
+    await editRich(runtime, pending.chatId, pending.messageId, view)
+  })
+
+  bot.command('admin', async grammyCtx => {
+    const chatId = grammyCtx.chat?.id
+    if (chatId === undefined) return
+    const locale = localeOf(grammyCtx.from?.language_code)
+    if (runtime.adminUserId === undefined || grammyCtx.from?.id !== runtime.adminUserId) {
+      await grammyCtx.reply(t(locale, 'accessDenied')).catch(() => undefined)
+      return
+    }
+    await sendRich(runtime, chatId, buildAdminView(locale))
+  })
+
+  bot.command('logs', async grammyCtx => {
+    const locale = localeOf(grammyCtx.from?.language_code)
+    if (runtime.adminUserId === undefined || grammyCtx.from?.id !== runtime.adminUserId) {
+      await grammyCtx.reply(t(locale, 'accessDenied')).catch(() => undefined)
+      return
+    }
+    await sendLogs(grammyCtx, locale, logger)
+  })
+
+  bot.on('message:text', async grammyCtx => {
+    const text = grammyCtx.message.text
+    if (text.startsWith('/')) return
+    const chatId = grammyCtx.chat.id
+    const userId = grammyCtx.from.id
+    const locale = localeOf(grammyCtx.from.language_code)
+    const messageId = grammyCtx.message.message_id
+    const binding = store.get(chatId)
+    const workspace = binding?.activeWorkspaceId === undefined ? undefined : workspaces.get(binding.activeWorkspaceId)
+    if (workspace === undefined) {
+      await sendWorkspaceView(grammyCtx, workspaces.list(), store, locale)
+      return
+    }
+    const archived = new Set(workspaces.archivedSessionIds)
+    if (
+      binding?.activeSessionId !== undefined
+      && workspace.sessionIds.includes(binding.activeSessionId)
+      && !archived.has(binding.activeSessionId)
+    ) {
+      await submitPrompt(runtime, chatId, binding.activeSessionId, { text, messageId }, locale)
+      return
+    }
+    const sessionsForWorkspace = await listSessions(runtime, workspace)
+    if (sessionsForWorkspace.length === 0) {
+      try {
+        const view = await createSessionForWorkspace(runtime, chatId, userId, workspace, locale, { text, messageId })
+        await grammyCtx.reply(view.text, { reply_markup: view.keyboard })
+        logger.info('session-created', 'created a Session for the workspace', {
+          chatId,
+          workspaceId: workspace.id,
+        })
+      } catch (error: unknown) {
+        logger.error('session-create-failed', messageOf(error), { chatId, workspaceId: workspace.id })
+        await grammyCtx.reply(`⚠️ ${t(locale, 'createFailed')} ${errorText(locale, error)}`)
+      }
+      return
+    }
+    if (sessionsForWorkspace.length === 1) {
+      const only = sessionsForWorkspace[0]!
+      const view = await activateSession(
+        runtime,
+        chatId,
+        userId,
+        workspace,
+        only.sessionId,
+        sessionTitle(only, locale),
+        locale,
+        { text, messageId },
+      )
+      await grammyCtx.reply(view.text, { reply_markup: view.keyboard })
+      return
+    }
+    runtime.pendingPrompt.set(chatId, { text, messageId })
+    const view = buildSessionsView(workspace, sessionsForWorkspace, locale)
+    await grammyCtx.reply(`${view.text}\n\n${t(locale, 'pendingText')}`, { reply_markup: view.keyboard })
+  })
+
+  bot.catch((error) => {
+    logger.error('update-failed', messageOf(error.error), {
+      updateId: error.ctx.update.update_id,
+      ...(error.ctx.chat?.id === undefined ? {} : { chatId: error.ctx.chat.id }),
+      ...(error.ctx.from?.id === undefined ? {} : { userId: error.ctx.from.id }),
+    })
+  })
+
+  try {
+    void sendBootGreeting(runtime).catch((error: unknown) => {
+      logger.warn('greeting-failed', messageOf(error))
+    })
+    await installCommands(bot, logger, adminUserId)
+    await startPolling(bot, logger, signal)
+  } finally {
+    for (const dispose of disposers) dispose()
+    await store.close()
+  }
+}
+
+export function apply(ctx: HarnessContext, rawConfig: unknown): void {
+  const logger = createPluginLogger(ctx)
+  let config: Config
+  try {
+    config = parseConfig(rawConfig)
+  } catch (error: unknown) {
+    logger.error('config-invalid', messageOf(error))
+    throw error
+  }
+
+  const workspaces = ctx.get('workspaceRegistry') as WorkspaceRegistry | undefined
+  if (workspaces === undefined) {
+    logger.error('service-missing', 'workspaceRegistry service is unavailable')
+    throw new Error('telegram-bot: workspaceRegistry service is unavailable')
+  }
+  const sessions = ctx.get('sessionController') as SessionController | undefined
+  if (sessions === undefined) {
+    logger.error('service-missing', 'sessionController service is unavailable')
+    throw new Error('telegram-bot: sessionController service is unavailable')
+  }
+  const credentials = ctx.get('credentials') as Credentials | undefined
+  if (credentials === undefined && config.botToken === undefined) {
+    logger.warn('credentials-missing', 'credentials service is unavailable; set config.botToken or restore credentials')
+  }
+
+  let bot: Bot | undefined
+  let controller: AbortController | undefined
+  let running: Promise<void> | undefined
+  let restarting: Promise<void> | undefined
+  let starting = false
+  let activeConfig = config
+
+  const start = (): void => {
+    if (controller !== undefined) return
+    starting = true
+    try {
+      // Volatile fields (`adminUserId`) are references: re-read them on every
+      // start so a settings save reaches the new runtime without a Host restart.
+      activeConfig = parseConfig(rawConfig)
+    } catch (error: unknown) {
+      logger.error('config-invalid', messageOf(error))
+    }
+    const next = new AbortController()
+    controller = next
+    running = runBot(ctx, activeConfig, workspaces, sessions, credentials, logger, next.signal, value => {
+      bot = value
+    }).catch((error: unknown) => {
+      if (!next.signal.aborted) {
+        logger.error('fatal', messageOf(error))
+      }
+    }).finally(() => {
+      if (controller === next) {
+        controller = undefined
+        running = undefined
+      }
+      starting = false
+    })
+  }
+
+  const stop = async (): Promise<void> => {
+    const current = controller
+    if (current === undefined) return
+    current.abort()
+    void bot?.stop().catch(() => undefined)
+    await running?.catch(() => undefined)
+  }
+
+  const restart = (): void => {
+    if (restarting !== undefined) return
+    restarting = (async () => {
+      await stop()
+      start()
+    })().finally(() => {
+      restarting = undefined
+    })
+  }
+
+  ctx.effect(() => {
+    start()
+    const tokenRef = activeConfig.botTokenRef ?? 'DSH_TELEGRAM_BOT_TOKEN'
+    const offCredentials = ctx.on('credentials/reference-updated', ref => {
+      if (ref === tokenRef) restart()
+    })
+    const offSettings = ctx.on('settings/document-updated', namespace => {
+      if (namespace === 'telegram-bot' && !starting) restart()
+    })
+    return async () => {
+      offCredentials()
+      offSettings()
+      logger.info('stopped', 'plugin disposed')
+      await stop()
+      logger.close()
+    }
+  })
+}
