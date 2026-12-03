@@ -59,13 +59,13 @@ pnpm dsh web
 В репозитории также лежит готовый к установке архив:
 
 ```text
-dist/shliamb-dsh-telegram-bot-0.2.2.tgz
+dist/shliamb-dsh-telegram-bot-0.2.4.tgz
 ```
 
 Если команда `dsh` доступна в `PATH`, выполните из корня репозитория:
 
 ```bash
-dsh plugin --profile web add ./dist/shliamb-dsh-telegram-bot-0.2.2.tgz
+dsh plugin --profile web add ./dist/shliamb-dsh-telegram-bot-0.2.4.tgz
 dsh web
 ```
 
@@ -73,7 +73,7 @@ dsh web
 
 ```bash
 cd /path/to/deepseek-harness
-pnpm dsh plugin --profile web add /path/to/HarnessBot/dist/shliamb-dsh-telegram-bot-0.2.2.tgz
+pnpm dsh plugin --profile web add /path/to/HarnessBot/dist/shliamb-dsh-telegram-bot-0.2.4.tgz
 pnpm dsh web
 ```
 

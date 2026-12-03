@@ -118,9 +118,9 @@
 - [x] **Phase 2.1 — подтверждения и вопросы.** Approval/request и user-questions/request кнопками, таймаут 10 минут.
 - [x] **Phase 2.3 — упрощение и админка.** В нижнем меню только `/start`; скрытые команды; стоп с подтверждением; `/admin` с логами и перезапуском; приветствие при старте; баланс до 2 знаков; сжатие через preset-команду `/compact`; исправлен `valueSchema` привязок.
 - [x] **Phase 3.1 — страница настроек.** Клиентская вкладка «Настроить»: токен в credentials (write-only) и ID админа в volatile-конфиге; автоперезапуск polling по событиям.
-- [x] **Phase 3.2a — документация и архив.** README.md на английском + README.ru.md, `LICENSE`, `.gitignore`, готовый `dist/shliamb-dsh-telegram-bot-0.2.2.tgz`; проверено отсутствие токена/ID в репозитории.
+- [x] **Phase 3.2a — документация и архив.** README.md на английском + README.ru.md, `LICENSE`, `.gitignore`, готовый `dist/shliamb-dsh-telegram-bot-0.2.4.tgz`; проверено отсутствие токена/ID в репозитории.
 - [ ] **Phase 2.2 — остатки интерактива.** `/history`, reply-маршрутизация, уведомления о завершении в других сессиях.
-- [x] **Phase 3.2b — npm.** Пакет `@shliamb/dsh-telegram-bot@0.2.2` опубликован в npm; профиль `web` переключён на registry-версию. Для загрузки registry-копии в текущий Host нужен рестарт.
+- [x] **Phase 3.2b — npm.** Пакет `@shliamb/dsh-telegram-bot@0.2.4` опубликован в npm; профиль `web` переключён на registry-версию. Для загрузки registry-копии в текущий Host нужен рестарт.
 - [ ] **Phase 3.2c — каталоги плагинов.** Добавить пакет в FindHarness/dsh.so (через npm `dsh-plugin` keyword или PR в awesome-dsh-plugin) и проверить установку/обновление через UI.
 
 - [x] **Phase 3.3 — вопросы в Telegram.** Вопросы показываются по одному; single-select кнопками, multi-select toggle + «Готово», без options — текст; «Свой ответ»/текст уходят как `custom`, «Пропустить» — пустой `selected`; пока вопрос/approval открыт, текст не ставится в очередь; батчи вопросов сериализуются по чату.

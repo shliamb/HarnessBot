@@ -516,6 +516,9 @@ const STRINGS = {
 
 type StringKey = keyof typeof STRINGS.ru
 
+/** Commands handled by dedicated grammY handlers; text starting with one is not a question answer. */
+const BOT_TEXT_COMMANDS = new Set(['start', 'menu', 'admin', 'new', 'compact', 'stop', 'status', 'logs'])
+
 function t(locale: Locale, key: StringKey): string {
   return STRINGS[locale][key]
 }
@@ -755,7 +758,7 @@ async function getBalance(
   }
   try {
     const result = await runtime.account.getBalance({
-      version: '@shliamb/dsh-telegram-bot/0.2.2',
+      version: '@shliamb/dsh-telegram-bot/0.2.4',
       locale,
       timezoneOffsetSeconds: -new Date().getTimezoneOffset() * 60,
     })
@@ -1252,19 +1255,8 @@ async function askQuestion(
   pending.messageId = messageId
   runtime.pendingQuestions.set(token, pending)
   runtime.pendingQuestionChats.set(chatId, token)
-  if (runtime.progress.has(sessionId)) {
-    await editProgress(runtime, sessionId, t(locale, 'questionWaiting'), false)
-  }
-  runtime.logger.info('question-shown', 'agent question sent to Telegram', {
-    chatId,
-    sessionId,
-    questionId: question.id,
-    index: questionIndex,
-    total: questionTotal,
-    multi: pending.multi,
-  })
 
-  return await new Promise<AskQuestionAnswerItem>(resolve => {
+  const answerPromise = new Promise<AskQuestionAnswerItem>(resolve => {
     let settled = false
     let timer: ReturnType<typeof setTimeout>
     const finish = (answer: AskQuestionAnswerItem, outcome: QuestionOutcome): void => {
@@ -1290,7 +1282,22 @@ async function askQuestion(
     finishStep = finish
     timer = setTimeout(() => finish(skip(), 'timeout'), Math.max(0, deadline - Date.now()))
     signal?.addEventListener('abort', () => finish(skip(), 'cancelled'), { once: true })
+    if (isAborted()) finish(skip(), 'cancelled')
   })
+
+  if (runtime.progress.has(sessionId)) {
+    void editProgress(runtime, sessionId, t(locale, 'questionWaiting'), false)
+  }
+  runtime.logger.info('question-shown', 'agent question sent to Telegram', {
+    chatId,
+    sessionId,
+    questionId: question.id,
+    index: questionIndex,
+    total: questionTotal,
+    multi: pending.multi,
+  })
+
+  return await answerPromise
 }
 
 async function handleQuestion(
@@ -2492,21 +2499,25 @@ async function runBot(
 
   bot.on('message:text', async grammyCtx => {
     const text = grammyCtx.message.text
-    if (text.startsWith('/')) return
     const chatId = grammyCtx.chat.id
     const userId = grammyCtx.from.id
     const locale = localeOf(grammyCtx.from.language_code)
     const messageId = grammyCtx.message.message_id
     const questionToken = runtime.pendingQuestionChats.get(chatId)
-    if (questionToken !== undefined) {
-      const pending = runtime.pendingQuestions.get(questionToken)
-      if (pending !== undefined) {
-        answerQuestionWithText(runtime, pending, text)
-        return
-      }
-      runtime.pendingQuestionChats.delete(chatId)
-    }
+    const pendingQuestion = questionToken === undefined ? undefined : runtime.pendingQuestions.get(questionToken)
+    if (questionToken !== undefined && pendingQuestion === undefined) runtime.pendingQuestionChats.delete(chatId)
     const approvalToken = runtime.pendingApprovalChats.get(chatId)
+    if (text.startsWith('/')) {
+      const command = text.slice(1).split(/[ @]/, 1)[0]?.toLowerCase()
+      if (command !== undefined && BOT_TEXT_COMMANDS.has(command)) return
+      // A slash-prefixed custom answer is valid while a question is open (for
+      // example a path); only commands are reserved.
+      if (pendingQuestion === undefined && approvalToken === undefined) return
+    }
+    if (pendingQuestion !== undefined) {
+      answerQuestionWithText(runtime, pendingQuestion, text)
+      return
+    }
     if (approvalToken !== undefined) {
       logger.info('approval-text-blocked', 'text ignored while an approval is pending', { chatId })
       await grammyCtx.reply(t(locale, 'approvalTextOnly')).catch(() => undefined)
