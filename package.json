@@ -1,15 +1,30 @@
 {
-  "name": "dsh-telegram-bot",
-  "version": "0.2.0",
+  "name": "@shliamb/dsh-telegram-bot",
+  "version": "0.2.1",
   "description": "Telegram bridge for DeepSeek Harness",
   "keywords": [
     "deepseek-harness",
     "dsh",
+    "dsh-plugin",
+    "dsh-bundle",
     "telegram",
+    "telegram-bot",
     "bot",
     "plugin",
     "bundle"
   ],
+  "author": "shliamb",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shliamb/HarnessBot.git"
+  },
+  "homepage": "https://github.com/shliamb/HarnessBot#readme",
+  "bugs": {
+    "url": "https://github.com/shliamb/HarnessBot/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",

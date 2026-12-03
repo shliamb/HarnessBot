@@ -36,7 +36,7 @@ export default defineConfig({
     entryFileNames: 'client.js',
     chunkFileNames: 'client.[name].js',
     intro: 'var module = { exports: {} }; var exports = module.exports;',
-    banner: 'window.__ModuleLoader__.load({ id: "dsh-telegram-bot", factory: (require) => {',
+    banner: 'window.__ModuleLoader__.load({ id: "@shliamb/dsh-telegram-bot", factory: (require) => {',
     footer: 'return module.exports; } });',
   },
 })

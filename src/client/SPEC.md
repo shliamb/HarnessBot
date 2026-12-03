@@ -6,7 +6,7 @@
 
 ## Входные данные
 
-- `ctx.slots` — слот `plugins.bundle.config`, ключ `dsh-telegram-bot`.
+- `ctx.slots` — слот `plugins.bundle.config`, ключ `@shliamb/dsh-telegram-bot`.
 - `ctx.locale` — словари `settings.telegramBot` (ru/en).
 - `ctx.remote.credentials` — `describe([ref])`, `set(ref, value)`, `unset(ref)`.
 - `ctx.configForms.get('telegram-bot')` — снапшот конфига с `adminUserId`.
@@ -24,7 +24,7 @@
 
 ## Логика (Вариации)
 
-1. `apply` регистрирует словари и три слота: `plugins.bundle.config` (ключ `dsh-telegram-bot`), `plugins.row.config` (ключ `dsh-telegram-bot#telegram-bot`) и `plugins.detail.actions` (`id: telegram-bot-configure`).
+1. `apply` регистрирует словари и три слота: `plugins.bundle.config` (ключ `@shliamb/dsh-telegram-bot`), `plugins.row.config` (ключ `@shliamb/dsh-telegram-bot#telegram-bot`) и `plugins.detail.actions` (`id: telegram-bot-configure`).
 2. Кнопка «Настроить» в шапке карточки скроллит к `[data-plugin-config]`; строка `telegram-bot` открывает отдельную страницу с формой.
 3. На монтировании страница вызывает `credentials.describe([TOKEN_REF])`, чтобы узнать `configured`/`writable`; значение не запрашивается.
 4. `adminUserId` читается из `ConfigFormSnapshot.value`; поле стартует с текущего числа.

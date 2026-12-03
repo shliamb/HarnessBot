@@ -2,6 +2,8 @@
 
 [English](README.md) | **Русский**
 
+Пакет: [`@shliamb/dsh-telegram-bot`](https://www.npmjs.com/package/@shliamb/dsh-telegram-bot)
+
 Telegram-мост для **DeepSeek Harness**. Плагин устанавливается в профиль `web` как внешний бандл и работает внутри Host-процесса: вы общаетесь с агентом из приватного чата Telegram, выбираете пространство и сессию, следите за длинными ходами через одно progress-сообщение и управляете Host удалённо.
 
 > **Статус:** Phase 2.2, ранняя альфа. Бандл рассчитан на DeepSeek Harness `0.2.2-alpha.3` и профиль `web`.
@@ -29,18 +31,41 @@ Telegram-мост для **DeepSeek Harness**. Плагин устанавлив
 
 ## Установка
 
-### Вариант 1 — готовый архив (рекомендуется)
+Пакет опубликован в npm как **`@shliamb/dsh-telegram-bot`**. Короткое имя `dsh-telegram-bot` уже занято другим проектом, поэтому используйте имя со scope.
 
-В репозитории лежит готовый к установке архив:
+### Вариант 1 — из npm (рекомендуется)
+
+Если команда `dsh` доступна в `PATH`:
+
+```bash
+dsh plugin --profile web add @shliamb/dsh-telegram-bot
+dsh web
+```
+
+Если Harness запускается из исходников:
+
+```bash
+cd /path/to/deepseek-harness
+pnpm dsh plugin --profile web add @shliamb/dsh-telegram-bot
+pnpm dsh web
+```
+
+То же самое можно сделать в интерфейсе: **Плагины → Add plugin**, ввести `@shliamb/dsh-telegram-bot` и подтвердить установку.
+
+После добавления нового бандла нужен перезапуск Host. Сессии и привязки переживают перезапуск; новая строка плагина и страница настроек загружаются при старте.
+
+### Вариант 2 — готовый архив
+
+В репозитории также лежит готовый к установке архив:
 
 ```text
-dist/dsh-telegram-bot-0.2.0.tgz
+dist/shliamb-dsh-telegram-bot-0.2.1.tgz
 ```
 
 Если команда `dsh` доступна в `PATH`, выполните из корня репозитория:
 
 ```bash
-dsh plugin --profile web add ./dist/dsh-telegram-bot-0.2.0.tgz
+dsh plugin --profile web add ./dist/shliamb-dsh-telegram-bot-0.2.1.tgz
 dsh web
 ```
 
@@ -48,15 +73,13 @@ dsh web
 
 ```bash
 cd /path/to/deepseek-harness
-pnpm dsh plugin --profile web add /path/to/HarnessBot/dist/dsh-telegram-bot-0.2.0.tgz
+pnpm dsh plugin --profile web add /path/to/HarnessBot/dist/shliamb-dsh-telegram-bot-0.2.1.tgz
 pnpm dsh web
 ```
 
 `dsh plugin` передаёт аргументы в pnpm внутри каталога профиля. Относительные пути считаются от каталога, где вы запустили команду, поэтому при сомнениях надёжнее абсолютный путь.
 
-После добавления нового бандла нужен перезапуск Host. Сессии и привязки переживают перезапуск; новая строка плагина и страница настроек загружаются при старте.
-
-### Вариант 2 — из исходников
+### Вариант 3 — из исходников
 
 ```bash
 cd /path/to/HarnessBot
@@ -72,16 +95,16 @@ pnpm dsh web
 
 ### Первый запуск
 
-Пока токен не настроен, бот не начинает long polling. Откройте Web-интерфейс, перейдите в **Плагины → dsh-telegram-bot** и укажите токен и Telegram ID, как описано ниже.
+Пока токен не настроен, бот не начинает long polling. Откройте Web-интерфейс, перейдите в **Плагины → @shliamb/dsh-telegram-bot** и укажите токен и Telegram ID, как описано ниже.
 
-Плагина пока нет в официальном каталоге плагинов DeepSeek Harness. До публикации устанавливайте его из архива или из checkout.
+Официального маркетплейса у DeepSeek Harness нет. Community-каталоги вроде FindHarness индексируют пакеты из npm, поэтому опубликованный scoped-пакет появляется там без отдельной отправки в магазин.
 
 ## Настройка
 
 ### Web-интерфейс
 
 1. Откройте Web-интерфейс Harness.
-2. Перейдите в **Плагины → dsh-telegram-bot**.
+2. Перейдите в **Плагины → @shliamb/dsh-telegram-bot**.
 3. Нажмите **«Настроить»** в правом верхнем углу карточки бандла или выберите строку `telegram-bot` в списке строк.
 4. Вставьте токен бота и введите числовой Telegram ID.
 5. Нажмите **«Сохранить»**.
@@ -209,7 +232,7 @@ ID админа хранится в конфиге плагина. Если `all
 
 ### Бот не отвечает
 
-1. Откройте **Плагины → dsh-telegram-bot → Настроить** и проверьте, что статус токена — **«настроен»**, а ID админа верный.
+1. Откройте **Плагины → @shliamb/dsh-telegram-bot → Настроить** и проверьте, что статус токена — **«настроен»**, а ID админа верный.
 2. Убедитесь, что пишете боту в приватном чате с админского аккаунта (или с аккаунта из `allowedUserIds`).
 3. Проверьте `$DSH_HOME/logs/telegram-bot.log` на `token-missing`, `polling-unauthorized`, `409` или `state-open-failed`.
 4. Если тот же токен опрашивает другой Host-процесс, остановите его: Telegram разрешает только одного потребителя long polling.

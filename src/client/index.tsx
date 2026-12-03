@@ -84,7 +84,7 @@ interface TelegramConfigureActionProps {
 
 /** Head action on the bundle page: jump to the configuration block at its bottom. */
 function TelegramConfigureAction(props: TelegramConfigureActionProps): ReactElement | null {
-  if (props.subject?.kind !== 'bundle' || props.subject.pkg?.name !== 'dsh-telegram-bot') return null
+  if (props.subject?.kind !== 'bundle' || props.subject.pkg?.name !== '@shliamb/dsh-telegram-bot') return null
   return (
     <Button
       variant="outline"
@@ -245,13 +245,13 @@ export function apply(ctx: ClientContext): void {
   // without the README above it.
   ctx.effect(() => ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
     name: 'plugins.bundle.config',
-    key: 'dsh-telegram-bot',
+    key: '@shliamb/dsh-telegram-bot',
     locale: NS,
     inject,
   }, TelegramSettings)), 'telegram-bot bundle settings')
   ctx.effect(() => ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
     name: 'plugins.row.config',
-    key: 'dsh-telegram-bot#telegram-bot',
+    key: '@shliamb/dsh-telegram-bot#telegram-bot',
     locale: NS,
     inject,
   }, TelegramSettings)), 'telegram-bot row settings')

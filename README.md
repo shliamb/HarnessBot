@@ -2,6 +2,8 @@
 
 **English** | [Русский](README.ru.md)
 
+Package: [`@shliamb/dsh-telegram-bot`](https://www.npmjs.com/package/@shliamb/dsh-telegram-bot)
+
 Telegram bridge for **DeepSeek Harness**. The plugin runs inside the Harness Host as an external bundle: you talk to the agent from a private Telegram chat, choose a workspace and session, follow long turns with a live progress message, and manage the Host remotely.
 
 > **Status:** Phase 2.2, early alpha. The bundle targets DeepSeek Harness `0.2.2-alpha.3` and the `web` profile.
@@ -29,18 +31,41 @@ Telegram bridge for **DeepSeek Harness**. The plugin runs inside the Harness Hos
 
 ## Installation
 
-### Option 1 — prebuilt archive (recommended)
+The package is published on npm as **`@shliamb/dsh-telegram-bot`**. The short name `dsh-telegram-bot` is already used by another project, so use the scoped name.
 
-The repository contains a ready-to-install archive:
+### Option 1 — from npm (recommended)
+
+With the `dsh` CLI on your `PATH`:
+
+```bash
+dsh plugin --profile web add @shliamb/dsh-telegram-bot
+dsh web
+```
+
+From a Harness source checkout:
+
+```bash
+cd /path/to/deepseek-harness
+pnpm dsh plugin --profile web add @shliamb/dsh-telegram-bot
+pnpm dsh web
+```
+
+The in-app path is **Plugins → Add plugin**. Enter `@shliamb/dsh-telegram-bot` and confirm the install.
+
+Adding a new bundle requires a Host restart. Chat sessions and bindings survive the restart; the new plugin row and its settings page are loaded on boot.
+
+### Option 2 — prebuilt archive
+
+The repository also contains a ready-to-install archive:
 
 ```text
-dist/dsh-telegram-bot-0.2.0.tgz
+dist/shliamb-dsh-telegram-bot-0.2.1.tgz
 ```
 
 If the `dsh` CLI is on your `PATH`, run this from the repository root:
 
 ```bash
-dsh plugin --profile web add ./dist/dsh-telegram-bot-0.2.0.tgz
+dsh plugin --profile web add ./dist/shliamb-dsh-telegram-bot-0.2.1.tgz
 dsh web
 ```
 
@@ -48,15 +73,13 @@ If you run Harness from a source checkout, use `pnpm dsh` from that checkout and
 
 ```bash
 cd /path/to/deepseek-harness
-pnpm dsh plugin --profile web add /path/to/HarnessBot/dist/dsh-telegram-bot-0.2.0.tgz
+pnpm dsh plugin --profile web add /path/to/HarnessBot/dist/shliamb-dsh-telegram-bot-0.2.1.tgz
 pnpm dsh web
 ```
 
 `dsh plugin` forwards its arguments to pnpm inside the profile directory. Relative paths are resolved from the directory where you run the command, so absolute paths are the safest option when in doubt.
 
-Adding a new bundle requires a Host restart. Chat sessions and bindings survive the restart; the new plugin row and its settings page are loaded on boot.
-
-### Option 2 — from source
+### Option 3 — from source
 
 ```bash
 cd /path/to/HarnessBot
@@ -72,16 +95,16 @@ A linked checkout keeps its own `node_modules`. After changing the source, run `
 
 ### First start
 
-The bot does not start long polling until a token is configured. Open the Web UI, go to **Plugins → dsh-telegram-bot**, and set the token and your Telegram ID as described below.
+The bot does not start long polling until a token is configured. Open the Web UI, go to **Plugins → @shliamb/dsh-telegram-bot**, and set the token and your Telegram ID as described below.
 
-The plugin is not in the official DeepSeek Harness plugin catalog yet. Until it is published there, install it from the archive or from a source checkout.
+DeepSeek Harness has no official plugin marketplace. Community directories such as FindHarness index packages published on npm, so publishing the scoped package makes the plugin discoverable without a separate store submission.
 
 ## Configuration
 
 ### Web UI
 
 1. Open the Harness Web UI.
-2. Go to **Plugins → dsh-telegram-bot**.
+2. Go to **Plugins → @shliamb/dsh-telegram-bot**.
 3. Click **Configure** in the top-right corner of the bundle card, or click the `telegram-bot` row in the row list.
 4. Paste the bot token and enter your numeric Telegram user ID.
 5. Click **Save**.
@@ -209,7 +232,7 @@ The restart runs in the background through `pnpm dsh web --no-open` and writes i
 
 ### The bot does not respond
 
-1. Open **Plugins → dsh-telegram-bot → Configure** and check that the token status is **configured** and the admin ID is correct.
+1. Open **Plugins → @shliamb/dsh-telegram-bot → Configure** and check that the token status is **configured** and the admin ID is correct.
 2. Make sure you write to the bot in a private chat from the admin account (or from an account in `allowedUserIds`).
 3. Check `$DSH_HOME/logs/telegram-bot.log` for `token-missing`, `polling-unauthorized`, `409` or `state-open-failed`.
 4. If another Host process is polling the same token, stop it; Telegram allows only one long-polling consumer.

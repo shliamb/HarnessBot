@@ -3,4 +3,4 @@
 
 - insert:
     - id: telegram-bot
-      name: 'dsh-telegram-bot'
+      name: '@shliamb/dsh-telegram-bot'

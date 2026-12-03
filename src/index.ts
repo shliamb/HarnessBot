@@ -1,5 +1,5 @@
 /**
- * dsh-telegram-bot — Phase 1 (text bridge).
+ * @shliamb/dsh-telegram-bot — Telegram bridge for DeepSeek Harness.
  *
  * Telegram workspace picker, text prompts into the selected DSH Session, one
  * edited progress message per Turn, and plain final text. All Host services
@@ -717,7 +717,7 @@ async function getBalance(
   }
   try {
     const result = await runtime.account.getBalance({
-      version: 'dsh-telegram-bot/0.1.0',
+      version: '@shliamb/dsh-telegram-bot/0.2.1',
       locale,
       timezoneOffsetSeconds: -new Date().getTimezoneOffset() * 60,
     })
@@ -1736,7 +1736,7 @@ async function runBot(
   const token = await resolveBotToken(ctx, config, credentials, signal)
   if (signal.aborted) return
   if (token === undefined) {
-    logger.warn('token-missing', 'Telegram bot token is not configured; open Plugins -> dsh-telegram-bot to set it')
+    logger.warn('token-missing', 'Telegram bot token is not configured; open Plugins -> @shliamb/dsh-telegram-bot to set it')
     return
   }
   const adminUserId = config.adminUserId ?? config.allowedUserIds?.[0]

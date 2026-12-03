@@ -1,5 +1,5 @@
 /**
- * dsh-telegram-bot — Phase 1 (text bridge).
+ * @shliamb/dsh-telegram-bot — Telegram bridge for DeepSeek Harness.
  *
  * Telegram workspace picker, text prompts into the selected DSH Session, one
  * edited progress message per Turn, and plain final text. All Host services
