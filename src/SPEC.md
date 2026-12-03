@@ -26,6 +26,8 @@
 - Клиентская страница `lib/client.js`: форма токена и ID админа в `plugins.bundle.config` и `plugins.row.config`, кнопка «Настроить» в `plugins.detail.actions`.
 - `lib/index.js` экспортирует `Config` для settings-формы.
 
+- Отдельные сообщения вопросов агента: варианты кнопками, «Свой ответ», «Пропустить»; результат редактируется на месте.
+
 ## Логика (Вариации)
 
 1. Валидировать конфиг: allowlist может быть пустым, админ опционален (до настройки).
@@ -45,6 +47,8 @@
 15. При HMR/reload — остановить старый runtime, поднять новый; привязки сохраняются.
 16. Звук: `ChatBinding.sound`; при выключенном — `disable_notification: true` для ответов, progress и приветствия.
 
+16. `user-questions/request` для привязанной сессии показывает вопросы в Telegram по одному: single-select — кнопки, multi-select — toggle + «Готово», без options — только текст; «Свой ответ» и текст при открытом вопросе уходят как `custom`, «Пропустить» — пустой `selected`. Пока вопрос/approval открыт, текст не ставится в очередь как новый prompt. Неподдерживаемый/непривязанный вопрос уходит в Web через `next()`.
+
 ## Обработка ошибок
 
 - Нет токена → лог `token-missing`, polling не стартует; после сохранения токена в настройках плагин перезапускается автоматически.
@@ -56,8 +60,9 @@
 - Rich send/edit failure → rich HTML fallback → plain text; меню → classic inline keyboard.
 - `accountController` отсутствует/ошибка → баланс `—`, лог `balance-failed`.
 - `/compact` недоступен (`commands` нет, команда не найдена) → понятный отказ; ошибки команды → локализованный текст.
-- Approval timeout 10 мин → `unavailable`; abort → `cancelled`.
-- Question timeout/abort → пустые `selected`; multi-select/free-text → `next()` (Web).
+- Approval timeout 10 мин → `unavailable`; abort → `cancelled`; текст при открытом approval не ставится в очередь.
+- Question timeout/abort → пустой `selected`; для нескольких вопросов остаток пропускается; `Next`/`Done` с пустым multi-select не отправляется.
+- Вопрос без agent/чата не показывается в Telegram и уходит в Web через `next()`; ошибка отправки первого вопроса тоже отдаёт запрос в Web.
 - Низкий баланс: предупреждение не чаще 1 раза в 6 часов; сбрасывается при балансе выше порога.
 - Перезапуск: при ошибке spawn — лог `restart-failed` и сообщение в Telegram, процесс не завершается; ошибки дочернего процесса — в `$DSH_HOME/logs/harness-restart.log`.
 - После рестарта браузерная сессия может потребовать обновления страницы; cookie подписана долговременным секретом, но launch URL нового процесса другой.

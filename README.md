@@ -15,7 +15,7 @@ Telegram bridge for **DeepSeek Harness**. The plugin runs inside the Harness Hos
 - Rich final answers: Markdown with tables, headings, lists and code; falls back to rich HTML and then to plain text.
 - One editable progress message per turn (`💭 thinking`, `🔧 tool`, `✍️ writing`, `✅ done`) instead of a stream of bash output.
 - Parallel turns: switch to another workspace while an older turn keeps updating. Its final answer still arrives in the same chat.
-- Tool approvals and agent questions as inline buttons.
+- Tool approvals and agent questions as inline buttons; typed text answers as custom, including multi-select.
 - Main menu with account balance, workspace, session, context usage and colored buttons.
 - Sound on/off per chat, history compaction via `/compact`, and a confirmed stop.
 - Admin screen with log download and remote Harness restart.
@@ -59,13 +59,13 @@ Adding a new bundle requires a Host restart. Chat sessions and bindings survive 
 The repository also contains a ready-to-install archive:
 
 ```text
-dist/shliamb-dsh-telegram-bot-0.2.1.tgz
+dist/shliamb-dsh-telegram-bot-0.2.2.tgz
 ```
 
 If the `dsh` CLI is on your `PATH`, run this from the repository root:
 
 ```bash
-dsh plugin --profile web add ./dist/shliamb-dsh-telegram-bot-0.2.1.tgz
+dsh plugin --profile web add ./dist/shliamb-dsh-telegram-bot-0.2.2.tgz
 dsh web
 ```
 
@@ -73,7 +73,7 @@ If you run Harness from a source checkout, use `pnpm dsh` from that checkout and
 
 ```bash
 cd /path/to/deepseek-harness
-pnpm dsh plugin --profile web add /path/to/HarnessBot/dist/shliamb-dsh-telegram-bot-0.2.1.tgz
+pnpm dsh plugin --profile web add /path/to/HarnessBot/dist/shliamb-dsh-telegram-bot-0.2.2.tgz
 pnpm dsh web
 ```
 
@@ -203,7 +203,7 @@ Turn tracking lives in Host memory. If the Host is restarted in the middle of a 
 
 When the agent requests a tool approval, the bot sends an inline **Allow** / **Deny** keyboard. When the agent asks a question with predefined options, the answers are inline buttons as well. Requests time out after 10 minutes.
 
-Approvals and questions are answered for the bound session. Questions that need multi-select or free-form text are left to the Web UI.
+Approvals and questions are answered for the bound session. The bot asks one question at a time. For a single-select question, tapping an option answers immediately; for a multi-select question, toggle the options and tap **Done**. Typing text while a question is open sends it as the custom answer (for multi-select it supplements the selected options), and **Skip** leaves the question unanswered. While a question or approval is open, ordinary text is not queued as a new prompt.
 
 ### Compaction, sound and stop
 
@@ -298,7 +298,7 @@ dist/                 Prebuilt install archive
 - Web settings expose only the token and the admin ID; `lowBalanceUsd`, `rich` and `apiRoot` are configured through `cordis.patch.yml`.
 - No voice or file handling: Telegram transcribes voice messages itself.
 - No proxy configuration.
-- Approvals and questions are tied to the bound session; multi-select and free-text questions continue in the Web UI.
+- Approvals and questions are tied to the bound session. An unbound or unsupported question is answered in the Web UI; Telegram supports single-select, multi-select, custom text and skip.
 - Progress tracking is in memory, so a Host restart in the middle of a turn can leave a stale progress message.
 
 ## Roadmap

@@ -252,13 +252,22 @@ interface PendingApproval {
   readonly finish: (outcome: ApprovalOutcome) => void
 }
 
+type QuestionOutcome = 'answered' | 'skipped' | 'timeout' | 'cancelled'
+
 interface PendingQuestion {
-  readonly questions: readonly AskQuestionItem[]
-  readonly answers: Map<number, string>
+  readonly token: string
+  readonly question: AskQuestionItem
+  readonly questionIndex: number
+  readonly questionTotal: number
   readonly chatId: number
-  readonly messageId: number
+  readonly sessionId: string
   readonly locale: Locale
-  readonly finish: (answer: AskQuestionAnswer) => void
+  readonly multi: boolean
+  readonly selected: Set<string>
+  readonly finish: (answer: AskQuestionAnswerItem, outcome: QuestionOutcome) => void
+  readonly done: Promise<void>
+  messageId: number
+  awaitingText: boolean
 }
 
 interface BotRuntime {
@@ -277,7 +286,10 @@ interface BotRuntime {
   readonly queues: Map<number, Promise<void>>
   readonly pendingPrompt: Map<number, PendingPrompt>
   readonly pendingApprovals: Map<string, PendingApproval>
+  readonly pendingApprovalChats: Map<number, string>
   readonly pendingQuestions: Map<string, PendingQuestion>
+  readonly pendingQuestionChats: Map<number, string>
+  readonly questionQueues: Map<number, Promise<void>>
   readonly balanceCache: BalanceCache
   readonly contextCache: Map<string, { percent?: number; at: number }>
   readonly lowBalanceWarnedAt: Map<number, number>
@@ -362,6 +374,19 @@ const STRINGS = {
     questionTitle: '❓ Вопрос агента',
     questionTimeout: '⌛ Вопрос без ответа',
     questionSelected: 'Выбрано',
+    questionHint: 'Нажми вариант или напиши свой ответ текстом.',
+    questionMultiHint: 'Отметь варианты и нажми «Готово» — или напиши свой ответ текстом.',
+    questionTextOnly: 'Напиши ответ текстом.',
+    questionCustom: '✍️ Свой ответ',
+    questionCustomPrompt: 'Напиши свой ответ одним сообщением.',
+    questionDone: '✅ Готово',
+    questionSkip: '⏭ Пропустить',
+    questionAnswered: '✅ Ответ отправлен',
+    questionSkipped: '⏭ Пропущено',
+    questionCancelled: '⌛ Вопрос снят',
+    questionNeedOption: 'Выбери хотя бы один вариант.',
+    questionWaiting: '❓ Жду ответа',
+    approvalTextOnly: 'Сейчас жду подтверждения. Нажми «Разрешить» или «Отклонить».',
     cancel: 'Отмена',
     stopConfirmTitle: '⏹ Остановить работу?',
     stopConfirmText: 'Текущий ход агента будет прерван.',
@@ -456,6 +481,19 @@ const STRINGS = {
     questionTitle: '❓ Agent question',
     questionTimeout: '⌛ Question timed out',
     questionSelected: 'Selected',
+    questionHint: 'Tap an option or reply with your own text.',
+    questionMultiHint: 'Select options and tap Done — or reply with your own text.',
+    questionTextOnly: 'Reply with text.',
+    questionCustom: '✍️ Write my answer',
+    questionCustomPrompt: 'Send your answer in one message.',
+    questionDone: '✅ Done',
+    questionSkip: '⏭ Skip',
+    questionAnswered: '✅ Answer sent',
+    questionSkipped: '⏭ Skipped',
+    questionCancelled: '⌛ Question dismissed',
+    questionNeedOption: 'Select at least one option.',
+    questionWaiting: '❓ Waiting for your answer',
+    approvalTextOnly: 'Approval is pending. Tap Allow or Reject.',
     cancel: 'Cancel',
     stopConfirmTitle: '⏹ Stop the work?',
     stopConfirmText: 'The current agent turn will be interrupted.',
@@ -717,7 +755,7 @@ async function getBalance(
   }
   try {
     const result = await runtime.account.getBalance({
-      version: '@shliamb/dsh-telegram-bot/0.2.1',
+      version: '@shliamb/dsh-telegram-bot/0.2.2',
       locale,
       timezoneOffsetSeconds: -new Date().getTimezoneOffset() * 60,
     })
@@ -1010,37 +1048,102 @@ function buildApprovalView(
   return { html, text, keyboard }
 }
 
-function buildQuestionsView(
-  request: AskQuestionRequest,
-  token: string,
+function questionOptionLabel(option: AskQuestionOption, selected: boolean): string {
+  return truncate(`${selected ? '✓ ' : ''}${option.label}`, 60)
+}
+
+function buildQuestionView(
+  pending: PendingQuestion,
   locale: Locale,
-  answers: ReadonlyMap<number, string> = new Map(),
 ): { html: string; text: string; keyboard: InlineKeyboard } {
-  const html: string[] = [`<h2>${escapeHtml(t(locale, 'questionTitle'))}</h2>`]
-  const text: string[] = [t(locale, 'questionTitle')]
+  const question = pending.question
+  const counter = pending.questionTotal > 1 ? ` ${pending.questionIndex + 1}/${pending.questionTotal}` : ''
+  const html: string[] = [`<h2>${escapeHtml(t(locale, 'questionTitle'))}${counter}</h2>`]
+  const text: string[] = [`${t(locale, 'questionTitle')}${counter}`]
+  if (question.header !== undefined && question.header.length > 0) {
+    html.push(`<h3>${escapeHtml(question.header)}</h3>`)
+    text.push('', question.header)
+  }
+  html.push(`<p>${escapeHtml(question.question)}</p>`)
+  text.push('', question.question)
+  if (question.detail !== undefined && question.detail.length > 0) {
+    html.push(`<p>${escapeHtml(question.detail)}</p>`)
+    text.push(question.detail)
+  }
+  const options = question.options ?? []
+  const hint = pending.awaitingText
+    ? t(locale, 'questionCustomPrompt')
+    : options.length === 0
+      ? t(locale, 'questionTextOnly')
+      : pending.multi
+        ? t(locale, 'questionMultiHint')
+        : t(locale, 'questionHint')
+  html.push(`<p><i>${escapeHtml(hint)}</i></p>`)
+  text.push('', hint)
+
   const keyboard = new InlineKeyboard()
-  request.questions.forEach((question, questionIndex) => {
-    html.push(`<h3>${escapeHtml(question.header ?? question.question)}</h3>`)
-    html.push(`<p>${escapeHtml(question.question)}</p>`)
-    if (question.detail !== undefined) html.push(`<p>${escapeHtml(question.detail)}</p>`)
-    text.push('', question.question)
-    if (question.detail !== undefined) text.push(question.detail)
-    const buttons: string[] = []
-    question.options?.forEach((option, optionIndex) => {
-      const selected = answers.get(questionIndex) === option.label
-      const label = `${selected ? '✓ ' : ''}${option.label}`
-      const data = `q:${token}:${questionIndex}:${optionIndex}`
-      buttons.push(`<tg-button type="callback_data" style="${selected ? 'success' : 'primary'}" data="${data}">${escapeHtml(label)}</tg-button>`)
-      keyboard.text(label, data).row()
-    })
-    if (buttons.length > 0) {
-      for (let index = 0; index < buttons.length; index += 3) {
-        html.push(`<tg-button-row align="left">${buttons.slice(index, index + 3).join('')}</tg-button-row>`)
-      }
-    }
-    question.options?.forEach(option => text.push(`• ${option.label}`))
+  const optionButtons: string[] = []
+  options.forEach((option, index) => {
+    const selected = pending.selected.has(option.label)
+    const label = questionOptionLabel(option, selected)
+    const data = `q:${pending.token}:o:${index}`
+    keyboard.text(label, data).row()
+    optionButtons.push(`<tg-button type="callback_data" style="${selected ? 'success' : 'primary'}" data="${data}">${escapeHtml(label)}</tg-button>`)
   })
+  for (let index = 0; index < optionButtons.length; index += 2) {
+    html.push(`<tg-button-row align="left">${optionButtons.slice(index, index + 2).join('')}</tg-button-row>`)
+  }
+
+  const extraButtons: string[] = []
+  if (pending.multi && options.length > 0) {
+    const data = `q:${pending.token}:d`
+    keyboard.text(t(locale, 'questionDone'), data)
+    extraButtons.push(`<tg-button type="callback_data" style="success" data="${data}">${escapeHtml(t(locale, 'questionDone'))}</tg-button>`)
+  }
+  if (options.length > 0) {
+    const data = `q:${pending.token}:c`
+    keyboard.text(t(locale, 'questionCustom'), data)
+    extraButtons.push(`<tg-button type="callback_data" style="primary" data="${data}">${escapeHtml(t(locale, 'questionCustom'))}</tg-button>`)
+  }
+  const skipData = `q:${pending.token}:s`
+  keyboard.text(t(locale, 'questionSkip'), skipData)
+  extraButtons.push(`<tg-button type="callback_data" style="link" data="${skipData}">${escapeHtml(t(locale, 'questionSkip'))}</tg-button>`)
+  if (extraButtons.length > 0) html.push(`<tg-button-row align="left">${extraButtons.join('')}</tg-button-row>`)
+
   return { html: html.join('\n'), text: text.join('\n'), keyboard }
+}
+
+function buildQuestionResultView(
+  question: AskQuestionItem,
+  answer: AskQuestionAnswerItem,
+  outcome: QuestionOutcome,
+  locale: Locale,
+): { html: string; text: string; keyboard: InlineKeyboard } {
+  const label = outcome === 'answered'
+    ? t(locale, 'questionAnswered')
+    : outcome === 'skipped'
+      ? t(locale, 'questionSkipped')
+      : outcome === 'timeout'
+        ? t(locale, 'questionTimeout')
+        : t(locale, 'questionCancelled')
+  const detailParts = [...answer.selected]
+  if (answer.custom !== undefined && answer.custom.length > 0) detailParts.push(answer.custom)
+  const detail = detailParts.join(' · ')
+  const html: string[] = [`<p><b>${escapeHtml(label)}</b></p>`, `<p>${escapeHtml(question.question)}</p>`]
+  const text: string[] = [label, question.question]
+  if (detail.length > 0) {
+    html.push(`<p>${escapeHtml(detail)}</p>`)
+    text.push(detail)
+  }
+  return { html: html.join('\n'), text: text.join('\n'), keyboard: new InlineKeyboard() }
+}
+
+async function clearQuestionKeyboard(runtime: BotRuntime, chatId: number, messageId: number): Promise<void> {
+  try {
+    await runtime.bot.api.editMessageReplyMarkup(chatId, messageId, { reply_markup: new InlineKeyboard() })
+  } catch (error: unknown) {
+    runtime.logger.warn('question-keyboard-clear-failed', messageOf(error), { chatId })
+  }
 }
 
 async function handleApproval(
@@ -1067,19 +1170,126 @@ async function handleApproval(
       settled = true
       clearTimeout(timer)
       runtime.pendingApprovals.delete(token)
+      if (runtime.pendingApprovalChats.get(chatId) === token) runtime.pendingApprovalChats.delete(chatId)
       resolve(outcome)
     }
     timer = setTimeout(() => {
       if (settled) return
       const timeout = homeOnlyView(t(locale, 'approvalTimeout'), locale)
-      runtime.pendingApprovals.delete(token)
       void editRich(runtime, chatId, messageId, timeout)
       finish('unavailable')
     }, 10 * 60 * 1_000)
     runtime.pendingApprovals.set(token, { chatId, messageId, locale, finish })
+    runtime.pendingApprovalChats.set(chatId, token)
     request.signal?.addEventListener('abort', () => {
       runtime.pendingApprovals.get(token)?.finish('cancelled')
     }, { once: true })
+  })
+}
+
+async function askQuestion(
+  runtime: BotRuntime,
+  chatId: number,
+  sessionId: string,
+  locale: Locale,
+  question: AskQuestionItem,
+  questionIndex: number,
+  questionTotal: number,
+  silent: boolean,
+  signal: AbortSignal | undefined,
+  deadline: number,
+): Promise<AskQuestionAnswerItem | undefined> {
+  const skip = (): AskQuestionAnswerItem => ({ id: question.id, selected: [] })
+  const isAborted = (): boolean => signal?.aborted === true
+  if (isAborted() || Date.now() >= deadline) return skip()
+
+  // A chat has one visible question. A question for another parallel Session
+  // waits for the visible one instead of cancelling it; text and callbacks
+  // always belong to the question currently on screen.
+  const previousToken = runtime.pendingQuestionChats.get(chatId)
+  const previous = previousToken === undefined ? undefined : runtime.pendingQuestions.get(previousToken)
+  if (previous !== undefined) {
+    runtime.logger.info('question-queued', 'waiting for the visible question to close', {
+      chatId,
+      sessionId,
+      questionId: question.id,
+      previousSessionId: previous.sessionId,
+    })
+    await previous.done
+  } else if (previousToken !== undefined) {
+    runtime.pendingQuestionChats.delete(chatId)
+  }
+  if (isAborted() || Date.now() >= deadline) return skip()
+
+  const token = randomUUID().slice(0, 8)
+  let finishStep: ((answer: AskQuestionAnswerItem, outcome: QuestionOutcome) => void) | undefined
+  let markDone: () => void = () => {}
+  const done = new Promise<void>(resolve => { markDone = resolve })
+  const pending: PendingQuestion = {
+    token,
+    question,
+    questionIndex,
+    questionTotal,
+    chatId,
+    sessionId,
+    locale,
+    multi: question.multiSelect === true,
+    selected: new Set<string>(),
+    messageId: 0,
+    awaitingText: false,
+    finish: (answer, outcome) => finishStep?.(answer, outcome),
+    done,
+  }
+  const messageId = await sendRich(runtime, chatId, buildQuestionView(pending, locale), silent)
+  if (messageId === undefined) {
+    runtime.logger.error('question-send-failed', 'could not send a question to Telegram', {
+      chatId,
+      sessionId,
+      questionId: question.id,
+    })
+    return undefined
+  }
+  pending.messageId = messageId
+  runtime.pendingQuestions.set(token, pending)
+  runtime.pendingQuestionChats.set(chatId, token)
+  if (runtime.progress.has(sessionId)) {
+    await editProgress(runtime, sessionId, t(locale, 'questionWaiting'), false)
+  }
+  runtime.logger.info('question-shown', 'agent question sent to Telegram', {
+    chatId,
+    sessionId,
+    questionId: question.id,
+    index: questionIndex,
+    total: questionTotal,
+    multi: pending.multi,
+  })
+
+  return await new Promise<AskQuestionAnswerItem>(resolve => {
+    let settled = false
+    let timer: ReturnType<typeof setTimeout>
+    const finish = (answer: AskQuestionAnswerItem, outcome: QuestionOutcome): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      runtime.pendingQuestions.delete(token)
+      if (runtime.pendingQuestionChats.get(chatId) === token) runtime.pendingQuestionChats.delete(chatId)
+      const result = buildQuestionResultView(question, answer, outcome, locale)
+      void (async () => {
+        await editRich(runtime, chatId, messageId, result)
+        await clearQuestionKeyboard(runtime, chatId, messageId)
+      })()
+      runtime.logger.info('question-closed', 'agent question closed', {
+        chatId,
+        sessionId,
+        questionId: question.id,
+        outcome,
+      })
+      markDone()
+      resolve(answer)
+    }
+    finishStep = finish
+    timer = setTimeout(() => finish(skip(), 'timeout'), Math.max(0, deadline - Date.now()))
+    signal?.addEventListener('abort', () => finish(skip(), 'cancelled'), { once: true })
   })
 }
 
@@ -1090,48 +1300,78 @@ async function handleQuestion(
 ): Promise<AskQuestionAnswer> {
   if (request.agent === undefined) return next()
   if (request.questions.length === 0) return next()
-  if (request.questions.some(question => question.multiSelect === true
-    || question.options === undefined
-    || question.options.length === 0)) return next()
-  if (request.signal?.aborted === true) {
-    return { answers: request.questions.map(question => ({ id: question.id, selected: [] })) }
-  }
+  const aborted = (): boolean => request.signal?.aborted === true
+  const skippedAll = (): AskQuestionAnswer => ({
+    answers: request.questions.map(question => ({ id: question.id, selected: [] })),
+  })
+  if (aborted()) return skippedAll()
   const chatIdRaw = chatForSession(runtime, request.agent.session.id)
   if (chatIdRaw === undefined) return next()
   const chatId = Number(chatIdRaw)
   if (!Number.isSafeInteger(chatId)) return next()
   const binding = runtime.store.get(chatIdRaw)
   const locale = binding?.locale ?? 'ru'
-  const token = randomUUID().slice(0, 8)
-  const answers = new Map<number, string>()
-  const messageId = await sendRich(runtime, chatId, buildQuestionsView(request, token, locale), binding?.sound === false)
-  if (messageId === undefined) return next()
+  const silent = binding?.sound === false
 
-  return await new Promise<AskQuestionAnswer>((resolve) => {
-    let settled = false
-    let timer: ReturnType<typeof setTimeout>
-    const skipped = (): AskQuestionAnswer => ({
-      answers: request.questions.map(question => ({ id: question.id, selected: [] })),
+  // Serialize whole question batches per chat. A second Session can ask while
+  // the first batch is between questions; let it wait for the visible batch
+  // instead of overtaking or cancelling it.
+  const previousBatch = runtime.questionQueues.get(chatId)
+  if (previousBatch !== undefined) {
+    runtime.logger.info('question-batch-queued', 'waiting for the visible question batch', {
+      chatId,
+      sessionId: request.agent.session.id,
     })
-    const finish = (answer: AskQuestionAnswer): void => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      runtime.pendingQuestions.delete(token)
-      resolve(answer)
+    await previousBatch
+    if (aborted()) return skippedAll()
+  }
+
+  let releaseBatch: () => void = () => {}
+  const batch = new Promise<void>(resolve => { releaseBatch = resolve })
+  runtime.questionQueues.set(chatId, batch)
+  try {
+    const deadline = Date.now() + 10 * 60 * 1_000
+    const answers: AskQuestionAnswerItem[] = []
+    for (let index = 0; index < request.questions.length; index += 1) {
+      const question = request.questions[index]!
+      if (aborted() || Date.now() >= deadline) {
+        answers.push({ id: question.id, selected: [] })
+        continue
+      }
+      try {
+        const item = await askQuestion(runtime, chatId, request.agent.session.id, locale, question, index, request.questions.length, silent, request.signal, deadline)
+        if (item === undefined) {
+          if (answers.length === 0) return next()
+          answers.push({ id: question.id, selected: [] })
+        } else {
+          answers.push(item)
+        }
+      } catch (error: unknown) {
+        runtime.logger.error('question-failed', messageOf(error), {
+          chatId,
+          sessionId: request.agent.session.id,
+          questionId: question.id,
+        })
+        answers.push({ id: question.id, selected: [] })
+      }
     }
-    timer = setTimeout(() => {
-      if (settled) return
-      const timeout = homeOnlyView(t(locale, 'questionTimeout'), locale)
-      runtime.pendingQuestions.delete(token)
-      void editRich(runtime, chatId, messageId, timeout)
-      finish(skipped())
-    }, 10 * 60 * 1_000)
-    runtime.pendingQuestions.set(token, { questions: request.questions, answers, chatId, messageId, locale, finish })
-    request.signal?.addEventListener('abort', () => {
-      runtime.pendingQuestions.get(token)?.finish(skipped())
-    }, { once: true })
+    return { answers }
+  } finally {
+    releaseBatch()
+    if (runtime.questionQueues.get(chatId) === batch) runtime.questionQueues.delete(chatId)
+  }
+}
+
+function answerQuestionWithText(runtime: BotRuntime, pending: PendingQuestion, text: string): void {
+  const selected = pending.multi ? [...pending.selected] : []
+  runtime.logger.info('question-answered', 'agent question answered with text', {
+    chatId: pending.chatId,
+    sessionId: pending.sessionId,
+    questionId: pending.question.id,
+    customLength: text.length,
+    selectedCount: selected.length,
   })
+  pending.finish({ id: pending.question.id, selected, custom: text }, 'answered')
 }
 
 function buildWorkspaceView(
@@ -1772,7 +2012,10 @@ async function runBot(
     queues: new Map(),
     pendingPrompt: new Map(),
     pendingApprovals: new Map(),
+    pendingApprovalChats: new Map(),
     pendingQuestions: new Map(),
+    pendingQuestionChats: new Map(),
+    questionQueues: new Map(),
     balanceCache: { at: 0 },
     contextCache: new Map(),
     lowBalanceWarnedAt: new Map(),
@@ -2174,43 +2417,57 @@ async function runBot(
     await editRich(runtime, pending.chatId, pending.messageId, homeOnlyView(text, locale))
   })
 
-  bot.callbackQuery(/^q:([^:]+):(\d+):(\d+)$/, async grammyCtx => {
+  bot.callbackQuery(/^q:([^:]+):(o|d|c|s)(?::(\d+))?$/, async grammyCtx => {
     const token = grammyCtx.match[1]
-    const questionIndex = Number(grammyCtx.match[2])
-    const optionIndex = Number(grammyCtx.match[3])
+    const action = grammyCtx.match[2]
+    const optionIndex = grammyCtx.match[3] === undefined ? undefined : Number(grammyCtx.match[3])
     const pending = runtime.pendingQuestions.get(token)
     const locale = pending?.locale ?? localeOf(grammyCtx.from?.language_code)
-    if (pending === undefined) {
+    if (pending === undefined || grammyCtx.chat?.id !== pending.chatId) {
       await grammyCtx.answerCallbackQuery({ text: t(locale, 'notFound') }).catch(() => undefined)
       return
     }
-    const question = pending.questions[questionIndex]
-    const option = question?.options?.[optionIndex]
-    if (question === undefined || option === undefined) {
-      await grammyCtx.answerCallbackQuery({ text: t(locale, 'notFound') }).catch(() => undefined)
-      return
-    }
-    pending.answers.set(questionIndex, option.label)
-    await grammyCtx.answerCallbackQuery({
-      text: truncate(`${t(locale, 'questionSelected')}: ${option.label}`, 180),
-    }).catch(() => undefined)
-    const allAnswered = pending.questions.every((_, index) => pending.answers.has(index))
-    if (allAnswered) {
-      const answer: AskQuestionAnswer = {
-        answers: pending.questions.map((item, index) => ({
-          id: item.id,
-          selected: [pending.answers.get(index)!],
-        })),
+    if (action === 'o') {
+      const option = optionIndex === undefined ? undefined : pending.question.options?.[optionIndex]
+      if (option === undefined) {
+        await grammyCtx.answerCallbackQuery({ text: t(locale, 'notFound') }).catch(() => undefined)
+        return
       }
-      pending.finish(answer)
-      const text = pending.questions
-        .map((item, index) => `${item.question}: ${pending.answers.get(index) ?? ''}`)
-        .join('\n')
-      await editRich(runtime, pending.chatId, pending.messageId, homeOnlyView(text, locale))
+      if (pending.multi) {
+        if (pending.selected.has(option.label)) pending.selected.delete(option.label)
+        else pending.selected.add(option.label)
+        await grammyCtx.answerCallbackQuery({
+          text: truncate(`${t(locale, 'questionSelected')}: ${option.label}`, 180),
+        }).catch(() => undefined)
+        await editRich(runtime, pending.chatId, pending.messageId, buildQuestionView(pending, locale))
+        return
+      }
+      await grammyCtx.answerCallbackQuery({
+        text: truncate(`${t(locale, 'questionSelected')}: ${option.label}`, 180),
+      }).catch(() => undefined)
+      pending.finish({ id: pending.question.id, selected: [option.label] }, 'answered')
       return
     }
-    const view = buildQuestionsView({ questions: pending.questions }, token, locale, pending.answers)
-    await editRich(runtime, pending.chatId, pending.messageId, view)
+    if (action === 'd') {
+      if (pending.selected.size === 0) {
+        await grammyCtx.answerCallbackQuery({
+          text: t(locale, 'questionNeedOption'),
+          show_alert: true,
+        }).catch(() => undefined)
+        return
+      }
+      await grammyCtx.answerCallbackQuery({ text: t(locale, 'questionAnswered') }).catch(() => undefined)
+      pending.finish({ id: pending.question.id, selected: [...pending.selected] }, 'answered')
+      return
+    }
+    if (action === 'c') {
+      pending.awaitingText = true
+      await grammyCtx.answerCallbackQuery({ text: t(locale, 'questionCustomPrompt') }).catch(() => undefined)
+      await editRich(runtime, pending.chatId, pending.messageId, buildQuestionView(pending, locale))
+      return
+    }
+    await grammyCtx.answerCallbackQuery({ text: t(locale, 'questionSkipped') }).catch(() => undefined)
+    pending.finish({ id: pending.question.id, selected: [] }, 'skipped')
   })
 
   bot.command('admin', async grammyCtx => {
@@ -2240,6 +2497,21 @@ async function runBot(
     const userId = grammyCtx.from.id
     const locale = localeOf(grammyCtx.from.language_code)
     const messageId = grammyCtx.message.message_id
+    const questionToken = runtime.pendingQuestionChats.get(chatId)
+    if (questionToken !== undefined) {
+      const pending = runtime.pendingQuestions.get(questionToken)
+      if (pending !== undefined) {
+        answerQuestionWithText(runtime, pending, text)
+        return
+      }
+      runtime.pendingQuestionChats.delete(chatId)
+    }
+    const approvalToken = runtime.pendingApprovalChats.get(chatId)
+    if (approvalToken !== undefined) {
+      logger.info('approval-text-blocked', 'text ignored while an approval is pending', { chatId })
+      await grammyCtx.reply(t(locale, 'approvalTextOnly')).catch(() => undefined)
+      return
+    }
     const binding = store.get(chatId)
     const workspace = binding?.activeWorkspaceId === undefined ? undefined : workspaces.get(binding.activeWorkspaceId)
     if (workspace === undefined) {
