@@ -67,11 +67,27 @@ interface SessionController {
   ): Promise<{ accepted: true }>
 }
 
+interface ContextPressure {
+  pressureTokens?: number
+  projectedTokens?: number
+  contextWindow?: number
+}
+
 interface TokenMeter {
   contextPressure(session: unknown): {
     pressureTokens?: number
-    projectedTokens?: number
     contextWindow?: number
+  }
+}
+
+/**
+ * The projection registry is the only public source of `projectedTokens`:
+ * `tokenMeter.contextPressure()` returns the provider sample alone and cannot
+ * see a compaction until the next request reports usage.
+ */
+interface SessionProjections {
+  snapshot(session: unknown, keys?: readonly string[]): {
+    values: Record<string, unknown>
   }
 }
 
@@ -288,6 +304,7 @@ interface BotRuntime {
   readonly sessions: SessionController
   readonly account: AccountController | undefined
   readonly tokenMeter: TokenMeter | undefined
+  readonly sessionProjections: SessionProjections | undefined
   readonly commands: CommandsService | undefined
   readonly adminUserId: number | undefined
   readonly allowedUserIds: readonly number[]
@@ -302,7 +319,6 @@ interface BotRuntime {
   readonly pendingQuestionChats: Map<number, string>
   readonly questionQueues: Map<number, Promise<void>>
   readonly balanceCache: BalanceCache
-  readonly contextCache: Map<string, { percent?: number; at: number }>
   readonly lowBalanceWarnedAt: Map<number, number>
   readonly rich: boolean
   readonly lowBalanceUsd: number
@@ -364,6 +380,8 @@ const STRINGS = {
     compactNoHistory: 'Нечего сжимать.',
     compactConfirm: 'Старая история будет заменена кратким резюме.',
     compactDone: 'История сжата.',
+    compactWorking: '⏳ Сжимаю историю…\nПодождите, пожалуйста.',
+    compactResultTitle: 'Сжатие истории',
     stop: '⏹ Стоп',
     stopDone: 'Остановлено.',
     stopIdle: 'Нечего останавливать.',
@@ -481,6 +499,8 @@ const STRINGS = {
     compactNoHistory: 'No compactable history.',
     compactConfirm: 'Older history will be replaced by a short summary.',
     compactDone: 'History compacted.',
+    compactWorking: '⏳ Compacting history…\nPlease wait.',
+    compactResultTitle: 'History compaction',
     stop: '⏹ Stop',
     stopDone: 'Stopped.',
     stopIdle: 'Nothing to stop.',
@@ -795,7 +815,7 @@ async function getBalance(
   }
   try {
     const result = await runtime.account.getBalance({
-      version: '@shliamb/dsh-telegram-bot/0.2.4',
+      version: '@shliamb/dsh-telegram-bot/0.2.7',
       locale,
       timezoneOffsetSeconds: -new Date().getTimezoneOffset() * 60,
     })
@@ -827,26 +847,43 @@ async function getBalance(
   }
 }
 
-async function getSessionContextLabel(runtime: BotRuntime, sessionId: string): Promise<string | undefined> {
-  if (runtime.tokenMeter === undefined) return undefined
-  const cached = runtime.contextCache.get(sessionId)
-  if (cached !== undefined && Date.now() - cached.at < 15_000) {
-    return cached.percent === undefined ? undefined : `${cached.percent}%`
+/**
+ * Read the client-facing context pressure. The projection view is the only
+ * place that carries `projectedTokens`, which already accounts for compaction;
+ * the token-meter facade returns the provider sample alone and therefore
+ * looks stale until the next request.
+ */
+function readContextPressure(runtime: BotRuntime, session: unknown): ContextPressure | undefined {
+  try {
+    const snapshot = runtime.sessionProjections?.snapshot(session, ['contextPressure'])
+    const value = asRecord(snapshot?.values['contextPressure'])
+    if (value !== undefined) {
+      return {
+        ...(typeof value['pressureTokens'] === 'number' ? { pressureTokens: value['pressureTokens'] } : {}),
+        ...(typeof value['projectedTokens'] === 'number' ? { projectedTokens: value['projectedTokens'] } : {}),
+        ...(typeof value['contextWindow'] === 'number' ? { contextWindow: value['contextWindow'] } : {}),
+      }
+    }
+  } catch (error: unknown) {
+    runtime.logger.warn('context-projection-failed', messageOf(error))
   }
+  return runtime.tokenMeter?.contextPressure(session)
+}
+
+async function getSessionContextLabel(runtime: BotRuntime, sessionId: string): Promise<string | undefined> {
   try {
     const result = await runtime.sessions.resolveAgent(sessionId)
     if (result.agent === undefined) return undefined
-    const pressure = runtime.tokenMeter.contextPressure(result.agent.session)
-    // `pressureTokens` is the last request's prompt size and cannot see a
-    // compaction. `projectedTokens` applies the surface delta since that
-    // sample, matching the Web context meter.
+    const pressure = readContextPressure(runtime, result.agent.session)
+    if (pressure === undefined) return undefined
+    // Match the Web meter: `projectedTokens` is what the next request would
+    // carry, so compaction is visible immediately.
     const used = pressure.projectedTokens ?? pressure.pressureTokens
     const percent = used !== undefined
       && pressure.contextWindow !== undefined
       && pressure.contextWindow > 0
-      ? Math.round(100 * used / pressure.contextWindow)
+      ? Math.min(100, Math.round(100 * used / pressure.contextWindow))
       : undefined
-    runtime.contextCache.set(sessionId, { percent, at: Date.now() })
     return percent === undefined ? undefined : `${percent}%`
   } catch (error: unknown) {
     runtime.logger.warn('context-failed', messageOf(error), { sessionId })
@@ -859,10 +896,15 @@ async function getContextLabel(runtime: BotRuntime, binding: ChatBinding | undef
   return getSessionContextLabel(runtime, binding.activeSessionId)
 }
 
-async function getMenuState(runtime: BotRuntime, chatId: number, locale: Locale): Promise<MenuState> {
+async function getMenuState(
+  runtime: BotRuntime,
+  chatId: number,
+  locale: Locale,
+  forceBalance = false,
+): Promise<MenuState> {
   const binding = runtime.store.get(chatId)
   const [balance, context] = await Promise.all([
-    getBalance(runtime, locale),
+    getBalance(runtime, locale, forceBalance),
     getContextLabel(runtime, binding),
   ])
   return {
@@ -947,7 +989,6 @@ async function runCompact(
     // The preset that owns the session registers /compact together with its
     // isolated compaction backend; calling the command uses the same path as Web.
     const execution = await commands.execute(result.agent, '/compact', [], AbortSignal.timeout(300_000))
-    runtime.contextCache.delete(sessionId)
     if (execution === undefined) return t(locale, 'compactUnavailable')
     runtime.logger.info('compact-result', 'manual compaction finished', {
       chatId,
@@ -970,7 +1011,7 @@ async function runCompact(
 async function statusText(runtime: BotRuntime, chatId: number, locale: Locale): Promise<string> {
   const binding = runtime.store.get(chatId)
   const workspace = binding?.activeWorkspaceId === undefined ? undefined : runtime.workspaces.get(binding.activeWorkspaceId)
-  const balance = await getBalance(runtime, locale)
+  const balance = await getBalance(runtime, locale, true)
   const context = await getContextLabel(runtime, binding)
   let agentStatus = '—'
   if (binding?.activeSessionId !== undefined) {
@@ -1188,14 +1229,6 @@ function buildQuestionResultView(
   return { html: html.join('\n'), text: text.join('\n'), keyboard: new InlineKeyboard() }
 }
 
-async function clearQuestionKeyboard(runtime: BotRuntime, chatId: number, messageId: number): Promise<void> {
-  try {
-    await runtime.bot.api.editMessageReplyMarkup(chatId, messageId, { reply_markup: new InlineKeyboard() })
-  } catch (error: unknown) {
-    runtime.logger.warn('question-keyboard-clear-failed', messageOf(error), { chatId })
-  }
-}
-
 async function handleApproval(
   runtime: BotRuntime,
   request: ApprovalRequest,
@@ -1346,7 +1379,6 @@ async function askQuestion(
       const result = buildQuestionResultView(question, answer, outcome, locale)
       void (async () => {
         await editRich(runtime, chatId, messageId, result)
-        await clearQuestionKeyboard(runtime, chatId, messageId)
       })()
       runtime.logger.info('question-closed', 'agent question closed', {
         chatId,
@@ -1650,8 +1682,9 @@ async function sendMainMenu(
   chatId: number,
   locale: Locale,
   editMessageId?: number,
+  forceBalance = false,
 ): Promise<void> {
-  const state = await getMenuState(runtime, chatId, locale)
+  const state = await getMenuState(runtime, chatId, locale, forceBalance)
   const view = buildMainMenu(runtime.workspaces.list(), state, locale)
   if (editMessageId !== undefined) await editRich(runtime, chatId, editMessageId, view)
   else await sendRich(runtime, chatId, view)
@@ -1707,6 +1740,27 @@ function buildCompactView(
   ].join('\n')
   const keyboard = new InlineKeyboard().text(t(locale, 'compact'), 'compact:yes').text(t(locale, 'back'), 'menu:home')
   return { html, text, keyboard }
+}
+
+function buildCompactWaitingView(locale: Locale): { html: string; text: string; keyboard: InlineKeyboard } {
+  const text = t(locale, 'compactWorking')
+  return {
+    html: `<p>${escapeHtml(text).replaceAll('\n', '<br>')}</p>`,
+    text,
+    keyboard: new InlineKeyboard(),
+  }
+}
+
+function buildCompactResultView(text: string, locale: Locale): { html: string; text: string; keyboard: InlineKeyboard } {
+  return {
+    html: [
+      `<h2>${escapeHtml(t(locale, 'compactResultTitle'))}</h2>`,
+      `<p>${escapeHtml(text).replaceAll('\n', '<br>')}</p>`,
+      `<tg-button-row align="left"><tg-button type="callback_data" style="primary" data="menu:home">${escapeHtml(t(locale, 'home'))}</tg-button></tg-button-row>`,
+    ].join('\n'),
+    text,
+    keyboard: new InlineKeyboard().text(t(locale, 'home'), 'menu:home'),
+  }
 }
 
 function sessionTitle(session: SessionSummary, locale: Locale): string {
@@ -2145,11 +2199,6 @@ async function handleSessionEvent(runtime: BotRuntime, session: DshSession, even
       void maybeWarnLowBalance(runtime, chatId, locale, silent)
       break
     }
-    case 'compaction/end':
-      // Compaction can also be started from Web; drop the cached percentage
-      // so the next menu reads the updated projection immediately.
-      runtime.contextCache.delete(session.id)
-      break
     default:
       break
   }
@@ -2225,6 +2274,7 @@ async function runBot(
   }
   const account = ctx.get('accountController') as AccountController | undefined
   const tokenMeter = ctx.get('tokenMeter') as TokenMeter | undefined
+  const sessionProjections = ctx.get('sessionProjections') as SessionProjections | undefined
   const commands = ctx.get('commands') as CommandsService | undefined
   const runtime: BotRuntime = {
     bot,
@@ -2233,6 +2283,7 @@ async function runBot(
     sessions,
     account,
     tokenMeter,
+    sessionProjections,
     commands,
     adminUserId,
     allowedUserIds: [...allowedUserIds],
@@ -2247,7 +2298,6 @@ async function runBot(
     pendingQuestionChats: new Map(),
     questionQueues: new Map(),
     balanceCache: { at: 0 },
-    contextCache: new Map(),
     lowBalanceWarnedAt: new Map(),
     rich: config.rich !== false,
     lowBalanceUsd: config.lowBalanceUsd ?? 1,
@@ -2325,14 +2375,14 @@ async function runBot(
     if (binding !== undefined) {
       await store.set({ ...binding, locale, updatedAt: Date.now() })
     }
-    await sendMainMenu(runtime, chatId, locale)
+    await sendMainMenu(runtime, chatId, locale, undefined, true)
   })
 
   bot.command('menu', async grammyCtx => {
     const chatId = grammyCtx.chat?.id
     if (chatId === undefined) return
     const locale = localeOf(grammyCtx.from?.language_code)
-    await sendMainMenu(runtime, chatId, locale)
+    await sendMainMenu(runtime, chatId, locale, undefined, true)
   })
 
   bot.command('new', async grammyCtx => {
@@ -2383,8 +2433,11 @@ async function runBot(
       await grammyCtx.reply(t(locale, 'noActiveSession'))
       return
     }
-    await grammyCtx.reply(await runCompact(runtime, chatId, locale, binding.activeSessionId))
-    await sendMainMenu(runtime, chatId, locale)
+    const waitingId = await sendRich(runtime, chatId, buildCompactWaitingView(locale), binding.sound === false)
+    const text = await runCompact(runtime, chatId, locale, binding.activeSessionId)
+    if (waitingId === undefined) await grammyCtx.reply(text)
+    else await editRich(runtime, chatId, waitingId, buildCompactResultView(text, locale))
+    await sendMainMenu(runtime, chatId, locale, undefined, true)
   })
 
   bot.callbackQuery(/^ws:(.+)$/, async grammyCtx => {
@@ -2511,7 +2564,7 @@ async function runBot(
     if (chatId === undefined) return
     const locale = localeOf(grammyCtx.from?.language_code)
     await grammyCtx.answerCallbackQuery().catch(() => undefined)
-    await sendMainMenu(runtime, chatId, locale, grammyCtx.callbackQuery?.message?.message_id)
+    await sendMainMenu(runtime, chatId, locale, grammyCtx.callbackQuery?.message?.message_id, true)
   })
 
   bot.callbackQuery('menu:sound', async grammyCtx => {
@@ -2575,14 +2628,11 @@ async function runBot(
       await grammyCtx.answerCallbackQuery({ text: t(locale, 'noActiveSession') }).catch(() => undefined)
       return
     }
-    await grammyCtx.answerCallbackQuery({ text: t(locale, 'compact') }).catch(() => undefined)
-    const text = await runCompact(runtime, chatId, locale, binding.activeSessionId)
-    const view = {
-      html: `<h2>${escapeHtml(t(locale, 'compactHistory'))}</h2><p>${escapeHtml(text)}</p><tg-button-row align="left"><tg-button type="callback_data" style="primary" data="menu:home">${escapeHtml(t(locale, 'home'))}</tg-button></tg-button-row>`,
-      text,
-      keyboard: new InlineKeyboard().text(t(locale, 'home'), 'menu:home'),
-    }
+    await grammyCtx.answerCallbackQuery().catch(() => undefined)
     const messageId = grammyCtx.callbackQuery?.message?.message_id
+    if (messageId !== undefined) await editRich(runtime, chatId, messageId, buildCompactWaitingView(locale))
+    const text = await runCompact(runtime, chatId, locale, binding.activeSessionId)
+    const view = buildCompactResultView(text, locale)
     if (messageId !== undefined) await editRich(runtime, chatId, messageId, view)
     else await sendRich(runtime, chatId, view)
   })

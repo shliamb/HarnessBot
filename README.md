@@ -6,7 +6,7 @@ Package: [`@shliamb/dsh-telegram-bot`](https://www.npmjs.com/package/@shliamb/ds
 
 Telegram bridge for **DeepSeek Harness**. The plugin runs inside the Harness Host as an external bundle: you talk to the agent from a private Telegram chat, choose a workspace and session, follow long turns with a live progress message, and manage the Host remotely.
 
-> **Status:** 0.2.6, early beta. The bundle targets DeepSeek Harness `0.2.2-alpha.3` and the `web` profile.
+> **Status:** 0.2.7, early beta. The bundle targets DeepSeek Harness `0.2.2-alpha.3` and the `web` profile.
 
 ## Features
 
@@ -18,7 +18,7 @@ Telegram bridge for **DeepSeek Harness**. The plugin runs inside the Harness Hos
 - Tool approvals and agent questions as inline buttons; typed text answers as custom, including multi-select.
 - Questions and approvals follow the active Telegram session: the bot claims them for that session; every other session stays in Web and gets a text notice after 15 seconds.
 - Main menu with account balance, workspace, session, context usage and colored buttons.
-- Context percentage matches the Web meter, including right after compaction.
+- Context percentage matches the Web meter, including right after compaction, and refreshes every time you open `/start` or `/menu`.
 - Draft sessions are hidden and reused, so pressing **New session** twice does not create duplicates; the current session is marked `✅`.
 - Sound on/off per chat, history compaction via `/compact`, and a confirmed stop.
 - Admin screen with log download and remote Harness restart.
@@ -32,6 +32,7 @@ The main menu in Russian: balance, active workspace and session, context usage, 
 
 ## What's new
 
+- **0.2.7 — fresh context and calm compaction.** The menu reads the projection view (`projectedTokens`), so the percentage is correct immediately after compaction and on every `/start`; pressing **Compact** replaces the confirmation with a waiting message and removes the buttons.
 - **0.2.6 — routing.** Questions and approvals belong to the Session currently open in Telegram. Other Sessions stay in Web, and after 15 seconds the bot sends a text notice with the workspace and Session name.
 - **0.2.5 — context and sessions.** The context percentage now matches Web after compaction (`projectedTokens`), empty draft Sessions are reused and hidden, and the current Session is marked `✅`.
 - **Languages.** The whole bot follows Telegram's interface language: `ru*` → Russian, any other → English. The binding locale is refreshed on every update, so a language change applies to progress, answers, questions and approvals immediately.
@@ -81,13 +82,13 @@ Adding a new bundle requires a Host restart. Chat sessions and bindings survive 
 The repository also contains a ready-to-install archive:
 
 ```text
-dist/shliamb-dsh-telegram-bot-0.2.6.tgz
+dist/shliamb-dsh-telegram-bot-0.2.7.tgz
 ```
 
 If the `dsh` CLI is on your `PATH`, run this from the repository root:
 
 ```bash
-dsh plugin --profile web add ./dist/shliamb-dsh-telegram-bot-0.2.6.tgz
+dsh plugin --profile web add ./dist/shliamb-dsh-telegram-bot-0.2.7.tgz
 dsh web
 ```
 
@@ -95,7 +96,7 @@ If you run Harness from a source checkout, use `pnpm dsh` from that checkout and
 
 ```bash
 cd /path/to/deepseek-harness
-pnpm dsh plugin --profile web add /path/to/HarnessBot/dist/shliamb-dsh-telegram-bot-0.2.6.tgz
+pnpm dsh plugin --profile web add /path/to/HarnessBot/dist/shliamb-dsh-telegram-bot-0.2.7.tgz
 pnpm dsh web
 ```
 
@@ -236,7 +237,7 @@ Where the prompt appears is decided by the Telegram binding. If the request belo
 
 ### Compaction, sound and stop
 
-- **Compact** shows the current context percentage and asks for confirmation. The plugin calls the preset-scoped `/compact` command through the `commands` service and reports the localized result and the new percentage. If the agent is busy, compaction is refused.
+- **Compact** shows the current context percentage and asks for confirmation. Pressing **Compact** replaces the card with a waiting message and removes the buttons, so repeated taps do nothing. The plugin calls the preset-scoped `/compact` command through the `commands` service and reports the localized result and the new percentage. If the agent is busy, compaction is refused.
 - **Sound** is stored per chat. When it is off, answers, progress edits and the startup greeting use `disable_notification`.
 - **Stop** asks for confirmation, then cancels the current turn with `agent.cancel({ kind: 'user' })`.
 
@@ -335,7 +336,8 @@ dist/                 Prebuilt install archive
 
 - Done in 0.2.5: context meter from `projectedTokens`, draft-session reuse, `✅` current session, English command fallback, locale sync.
 - Done in 0.2.6: active-session routing for questions and approvals, 15-second Web-waiting text notice, diagnostics.
-- Next: remove the redundant question-keyboard clear call; `/history`; reply routing; completion notifications for other sessions; plugin catalog listing.
+- Done in 0.2.7: context from the projection snapshot, forced refresh on menu open, compact waiting state, removed the redundant question-keyboard clear call.
+- Next: `/history`; reply routing; completion notifications for other sessions; plugin catalog listing.
 
 ## License
 

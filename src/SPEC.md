@@ -7,7 +7,7 @@
 ## Входные данные
 
 - `config` (schemastery `Config`): `adminUserId?` (volatile), `allowedUserIds?` (default `[]`), `botTokenRef?` (default `DSH_TELEGRAM_BOT_TOKEN`), `botToken?` (secret), `apiRoot?`, `lowBalanceUsd?` (default 1), `rich?` (default true).
-- `ctx`: профиль `web` с обязательными `workspaceRegistry`, `sessionController`, `credentials`, `commands`; опциональными `accountController` (баланс), `tokenMeter` (процент контекста), `storageDomain` (привязки), `settings`.
+- `ctx`: профиль `web` с обязательными `workspaceRegistry`, `sessionController`, `credentials`, `commands`; опциональными `accountController` (баланс), `tokenMeter` (fallback процента), `sessionProjections` (актуальный процент контекста), `storageDomain` (привязки), `settings`.
 - `adminUserId` приходит как `Volatile`-ссылка; при старте и после `settings/document-updated` значение перечитывается.
 - Токен читается из credentials по `botTokenRef` (или `config.botToken` для headless); если токена нет — плагин живёт без polling.
 - `compaction` не инжектится: сжатие идёт через команду `/compact` сервиса `commands`.
@@ -46,7 +46,7 @@
 8. На свежем старте процесса (uptime < 180 с) отправить админу rich-приветствие; при HMR не дублировать.
 9. `/start` и `/menu` — один rich-экран; текст уходит в `sessionController.prompt` с `requestId`.
 10. Сессии: пустые (`blank`) черновики скрыты из picker; «Новая сессия» переиспользует существующий черновик через `create({ workspaceId, sessionId })`; текущая помечается `✅`.
-11. Сжатие: idle-проверка → `commands.execute(agent, '/compact')`; context-кэш сбрасывается; процент считается по `projectedTokens ?? pressureTokens` и показывается после сжатия. `compaction/end` также сбрасывает кэш (сжатие из Web).
+11. Сжатие: idle-проверка → `commands.execute(agent, '/compact')`; процент читается из `sessionProjections.snapshot(..., ['contextPressure'])` (`projectedTokens ?? pressureTokens`) и показывается после сжатия. Кэша нет; `/start`, `/menu`, «Домой» и `/status` всегда читают актуальное значение. При нажатии «Сжать» карточка сразу заменяется на «Ожидайте» без кнопок.
 12. Баланс: `accountController.getBalance`, кэш 60 с, два знака после запятой.
 13. Стоп: подтверждение в rich-меню, затем `agent.cancel({ kind: 'user' })`.
 14. `/admin`: лог документом; перезапуск Harness после подтверждения — фоновый re-exec через `pnpm dsh web --no-open` (не сырой Node, иначе pnpm-разрешение модулей теряется).
@@ -79,3 +79,4 @@
 - Новый бандл/клиентская страница требуют рестарта Host; HMR не всегда подхватывает новый клиентский entry.
 
 - 0.2.6: вопрос/approval активной Telegram-сессии забирает бот; для неактивной — Web и текст через 15 с; без agent/чата — Web без уведомления, если админ не задан.
+- 0.2.7: процент контекста из projection snapshot (`projectedTokens`), без 15-сек кэша; `/start` обновляет баланс и контекст; при сжатии показывается «Ожидайте», кнопки убираются; удалён лишний clear клавиатуры вопроса.

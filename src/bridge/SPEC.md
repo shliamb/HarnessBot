@@ -7,14 +7,14 @@
 ## Входные данные
 
 - Входящий текст/команды/callback из Telegram.
-- `session/event`: `turn/start`, `assistant/message`, `tool/call`, `tool/result`, `turn/end`, `compaction/end`, `approval/asked`.
+- `session/event`: `turn/start`, `assistant/message`, `tool/call`, `tool/result`, `turn/end`, `approval/asked`.
 - `agent/status`.
-- `ctx.workspaceRegistry`, `ctx.sessionController`, `ctx.tokenMeter`, `ctx.commands`.
+- `ctx.workspaceRegistry`, `ctx.sessionController`, `ctx.tokenMeter`, `ctx.sessionProjections`, `ctx.commands`.
 - `compaction` не инжектится: ручное сжатие выполняется командой `/compact`, зарегистрированной preset-ом сессии.
 
 ## Выходные данные
 
-- `commands.execute(agent, '/compact', [], timeout)` и локализованный результат сжатия; процент контекста из `projectedTokens ?? pressureTokens`; после сжатия — обновлённый процент.
+- `commands.execute(agent, '/compact', [], timeout)` и локализованный результат сжатия; процент контекста из projection view (`projectedTokens ?? pressureTokens`); после сжатия — обновлённый процент.
 - Переиспользование пустого черновика сессии вместо создания дубля.
 - Понятные ошибки на языке пользователя.
 
@@ -28,7 +28,7 @@
 4. Входящий текст → `prompt({ requestId: telegram:<chat>:<msgId>, mode: 'queue' })`.
 5. `turn/end` классифицировать: `completed`, `error`, `aborted`, `max-tokens`, `interrupted`.
 6. Фильтровать subagent-сессии; пространство определять по `session.header.cwd` через `resolveByPath`.
-7. Сжатие: только idle; `commands.execute(agent, '/compact', [], timeout)` — тот же preset-scoped обработчик, что в Web. Процент — `tokenMeter.contextPressure`, брать `projectedTokens ?? pressureTokens`: `pressureTokens` — расход последнего запроса и не видит сжатие. Кэш 15 с сбрасывается после `runCompact` и по `compaction/end`.
+7. Сжатие: только idle; `commands.execute(agent, '/compact', [], timeout)` — тот же preset-scoped обработчик, что в Web. Процент — `sessionProjections.snapshot(session, ['contextPressure'])`, брать `projectedTokens ?? pressureTokens`: `pressureTokens` — расход последнего запроса и не видит сжатие, `projectedTokens` учитывает compaction. Кэша нет; после `runCompact` и при каждом открытии меню значение читается заново.
 8. Reply на сообщение бота: карта `messageId→sessionId`; после рестарта — активная привязка.
 
 ### Phase 1 (реализовано в `src/index.ts`)
@@ -61,9 +61,9 @@
 
 ### Управление и интерактив (Phase 1.3 / 2)
 
-- `getSessionContextLabel`: `resolveAgent` + `tokenMeter.contextPressure`; `projectedTokens ?? pressureTokens`, кэш 15 с; сброс после сжатия и по `compaction/end`.
+- `getSessionContextLabel`: `resolveAgent` + `sessionProjections.snapshot(..., ['contextPressure'])`; `projectedTokens ?? pressureTokens`, без кэша; fallback на `tokenMeter.contextPressure` для старых Host.
 - `getBalance`: `accountController.getBalance`, кэш 60 с; формат `$`/`¥`.
-- `runCompact`: idle-проверка, `commands.execute(agent, '/compact')`, маппинг результата (успех/нет истории/занято/отменено/изменено/резюме/commit/persistence), сброс context-кэша и показ нового процента.
+- `runCompact`: idle-проверка, `commands.execute(agent, '/compact')`, маппинг результата (успех/нет истории/занято/отменено/изменено/резюме/commit/persistence), показ нового процента из projection view.
 - `stopActive`: `agent.cancel({ kind: 'user' })`.
 - `handleApproval`: для сессии, привязанной к чату или отслеживаемой после Telegram-промпта; иначе `next()`; 10 минут; outcome.
 - `handleQuestion`: для привязанной сессии — single-select, multi-select, вариант без options, «Свой ответ» и «Пропустить»; вопросы сериализуются по чату; для непривязанного/неподдерживаемого вопроса — `next()`; 10 минут.

@@ -2,7 +2,7 @@
 
 ## Суть работы
 
-Узкий фасад над Host-сервисами DSH: workspaceRegistry, sessionController, agents, tokenMeter, commands, credentials. Только type-only/локальные структурные типы, без runtime-импортов `@deepseek-ai/dsh-*`.
+Узкий фасад над Host-сервисами DSH: workspaceRegistry, sessionController, agents, tokenMeter, sessionProjections, commands, credentials. Только type-only/локальные структурные типы, без runtime-импортов `@deepseek-ai/dsh-*`.
 
 ## Входные данные
 
@@ -13,12 +13,13 @@
 ## Выходные данные
 
 - Типизированные методы: `listWorkspaces`, `listSessions`, `resolveAgent`, `createSession`, `prompt`, `compact` (через `commands.execute('/compact')`), `contextPercent`, `resolveToken`.
+- `sessionProjections.snapshot(session, ['contextPressure'])` — единственный публичный источник `projectedTokens`; `tokenMeter.contextPressure()` возвращает только `pressureTokens`/`contextWindow`.
 - Нормализованные ошибки DSH.
 
 ## Логика (Вариации)
 
 1. Определить локальные интерфейсы для используемых сервисов.
-2. `ctx.get()` для опциональных `tokenMeter`/`accountController`; `commands` обязателен и добавлен в `inject`.
+2. `ctx.get()` для опциональных `tokenMeter`/`sessionProjections`/`accountController`; `commands` обязателен и добавлен в `inject`.
 3. `resolveAgent` возвращает `{ agent }` или `{ error }`; ошибки нормализовать.
 4. `prompt` вызывать напрямую с `AbortSignal`.
 5. Сжатие — не через корневой `compaction`, а командой `/compact` через `commands.execute`, потому что backend живёт в preset-scope.
