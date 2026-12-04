@@ -9,13 +9,37 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { openSync } from 'node:fs'
-import { Bot, InlineKeyboard, InputFile, type Context } from 'grammy'
+import { Bot, InputFile, type Context } from 'grammy'
 import z from '@deepseek-ai/schemastery'
 import { createPluginLogger, type PluginLogger } from './logging/index.js'
 import { BindingStore, type ChatBinding } from './state/index.js'
 
 export const name = 'telegram-bot'
 export const inject = ['workspaceRegistry', 'sessionController', 'credentials', 'commands']
+
+/**
+ * grammY's browser entry (`grammy/web`) does not export `InlineKeyboard`, and
+ * the Host can resolve that condition after a plugin reload. Keep a minimal
+ * builder that serializes to the Bot API inline-keyboard shape.
+ */
+class InlineKeyboard {
+  readonly inline_keyboard: Array<Array<{ text: string; callback_data: string }>> = []
+  #nextRow = true
+
+  text(text: string, callbackData: string): this {
+    if (this.#nextRow) {
+      this.inline_keyboard.push([])
+      this.#nextRow = false
+    }
+    this.inline_keyboard[this.inline_keyboard.length - 1]!.push({ text, callback_data: callbackData })
+    return this
+  }
+
+  row(): this {
+    this.#nextRow = true
+    return this
+  }
+}
 
 type Locale = 'ru' | 'en'
 
@@ -815,7 +839,7 @@ async function getBalance(
   }
   try {
     const result = await runtime.account.getBalance({
-      version: '@shliamb/dsh-telegram-bot/0.2.7',
+      version: '@shliamb/dsh-telegram-bot/0.2.8',
       locale,
       timezoneOffsetSeconds: -new Date().getTimezoneOffset() * 60,
     })

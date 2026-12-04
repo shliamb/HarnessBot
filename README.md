@@ -6,7 +6,7 @@ Package: [`@shliamb/dsh-telegram-bot`](https://www.npmjs.com/package/@shliamb/ds
 
 Telegram bridge for **DeepSeek Harness**. The plugin runs inside the Harness Host as an external bundle: you talk to the agent from a private Telegram chat, choose a workspace and session, follow long turns with a live progress message, and manage the Host remotely.
 
-> **Status:** 0.2.7, early beta. The bundle targets DeepSeek Harness `0.2.2-alpha.3` and the `web` profile.
+> **Status:** 0.2.8, early beta. The bundle targets DeepSeek Harness `0.2.2-alpha.3` and the `web` profile.
 
 ## Features
 
@@ -32,6 +32,7 @@ The main menu in Russian: balance, active workspace and session, context usage, 
 
 ## What's new
 
+- **0.2.8 — reload-safe keyboards.** The bot no longer depends on grammY's `InlineKeyboard` export, which is missing from the browser entry; menus, questions and approvals keep working after a plugin reload.
 - **0.2.7 — fresh context and calm compaction.** The menu reads the projection view (`projectedTokens`), so the percentage is correct immediately after compaction and on every `/start`; pressing **Compact** replaces the confirmation with a waiting message and removes the buttons.
 - **0.2.6 — routing.** Questions and approvals belong to the Session currently open in Telegram. Other Sessions stay in Web, and after 15 seconds the bot sends a text notice with the workspace and Session name.
 - **0.2.5 — sessions and context groundwork.** Empty draft Sessions are reused and hidden, and the current Session is marked `✅`; the context-meter fix landed in 0.2.7.
@@ -82,13 +83,13 @@ Adding a new bundle requires a Host restart. Chat sessions and bindings survive 
 The repository also contains a ready-to-install archive:
 
 ```text
-dist/shliamb-dsh-telegram-bot-0.2.7.tgz
+dist/shliamb-dsh-telegram-bot-0.2.8.tgz
 ```
 
 If the `dsh` CLI is on your `PATH`, run this from the repository root:
 
 ```bash
-dsh plugin --profile web add ./dist/shliamb-dsh-telegram-bot-0.2.7.tgz
+dsh plugin --profile web add ./dist/shliamb-dsh-telegram-bot-0.2.8.tgz
 dsh web
 ```
 
@@ -96,7 +97,7 @@ If you run Harness from a source checkout, use `pnpm dsh` from that checkout and
 
 ```bash
 cd /path/to/deepseek-harness
-pnpm dsh plugin --profile web add /path/to/HarnessBot/dist/shliamb-dsh-telegram-bot-0.2.7.tgz
+pnpm dsh plugin --profile web add /path/to/HarnessBot/dist/shliamb-dsh-telegram-bot-0.2.8.tgz
 pnpm dsh web
 ```
 
@@ -337,6 +338,7 @@ dist/                 Prebuilt install archive
 - Done in 0.2.5: context meter from `projectedTokens`, draft-session reuse, `✅` current session, English command fallback, locale sync.
 - Done in 0.2.6: active-session routing for questions and approvals, 15-second Web-waiting text notice, diagnostics.
 - Done in 0.2.7: context from the projection snapshot, forced refresh on menu open, compact waiting state, removed the redundant question-keyboard clear call.
+- Done in 0.2.8: local inline-keyboard builder, so plugin reloads no longer break menus, questions and approvals.
 - Next: `/history`; reply routing; completion notifications for other sessions; plugin catalog listing.
 
 ## License

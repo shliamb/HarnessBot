@@ -6,7 +6,7 @@
 
 Telegram-мост для **DeepSeek Harness**. Плагин устанавливается в профиль `web` как внешний бандл и работает внутри Host-процесса: вы общаетесь с агентом из приватного чата Telegram, выбираете пространство и сессию, следите за длинными ходами через одно progress-сообщение и управляете Host удалённо.
 
-> **Статус:** 0.2.7, ранняя бета. Бандл рассчитан на DeepSeek Harness `0.2.2-alpha.3` и профиль `web`.
+> **Статус:** 0.2.8, ранняя бета. Бандл рассчитан на DeepSeek Harness `0.2.2-alpha.3` и профиль `web`.
 
 ## Возможности
 
@@ -32,6 +32,7 @@ Telegram-мост для **DeepSeek Harness**. Плагин устанавлив
 
 ## Что нового
 
+- **0.2.8 — кнопки после перезагрузки.** Бот больше не зависит от экспорта `InlineKeyboard` из grammY, которого нет в browser-entry; меню, вопросы и подтверждения работают после reload плагина.
 - **0.2.7 — свежий контекст и спокойное сжатие.** Меню читает projection view (`projectedTokens`), поэтому процент верный сразу после сжатия и при каждом `/start`; нажатие **«Сжать»** заменяет подтверждение сообщением «Ожидайте» и убирает кнопки.
 - **0.2.6 — маршрутизация.** Вопросы и подтверждения принадлежат сессии, которая сейчас открыта в Telegram. Остальные сессии остаются в Web, а через 15 секунд бот присылает текст с названием пространства и сессии.
 - **0.2.5 — сессии и задел по контексту.** Пустые черновики сессий скрыты и переиспользуются, текущая помечена `✅`; сам процент контекста исправлен в 0.2.7.
@@ -82,13 +83,13 @@ pnpm dsh web
 В репозитории также лежит готовый к установке архив:
 
 ```text
-dist/shliamb-dsh-telegram-bot-0.2.7.tgz
+dist/shliamb-dsh-telegram-bot-0.2.8.tgz
 ```
 
 Если команда `dsh` доступна в `PATH`, выполните из корня репозитория:
 
 ```bash
-dsh plugin --profile web add ./dist/shliamb-dsh-telegram-bot-0.2.7.tgz
+dsh plugin --profile web add ./dist/shliamb-dsh-telegram-bot-0.2.8.tgz
 dsh web
 ```
 
@@ -96,7 +97,7 @@ dsh web
 
 ```bash
 cd /path/to/deepseek-harness
-pnpm dsh plugin --profile web add /path/to/HarnessBot/dist/shliamb-dsh-telegram-bot-0.2.7.tgz
+pnpm dsh plugin --profile web add /path/to/HarnessBot/dist/shliamb-dsh-telegram-bot-0.2.8.tgz
 pnpm dsh web
 ```
 
