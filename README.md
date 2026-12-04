@@ -6,7 +6,7 @@ Package: [`@shliamb/dsh-telegram-bot`](https://www.npmjs.com/package/@shliamb/ds
 
 Telegram bridge for **DeepSeek Harness**. The plugin runs inside the Harness Host as an external bundle: you talk to the agent from a private Telegram chat, choose a workspace and session, follow long turns with a live progress message, and manage the Host remotely.
 
-> **Status:** Phase 2.2, early alpha. The bundle targets DeepSeek Harness `0.2.2-alpha.3` and the `web` profile.
+> **Status:** 0.2.6, early beta. The bundle targets DeepSeek Harness `0.2.2-alpha.3` and the `web` profile.
 
 ## Features
 
@@ -16,10 +16,25 @@ Telegram bridge for **DeepSeek Harness**. The plugin runs inside the Harness Hos
 - One editable progress message per turn (`💭 thinking`, `🔧 tool`, `✍️ writing`, `✅ done`) instead of a stream of bash output.
 - Parallel turns: switch to another workspace while an older turn keeps updating. Its final answer still arrives in the same chat.
 - Tool approvals and agent questions as inline buttons; typed text answers as custom, including multi-select.
+- Questions and approvals follow the active Telegram session: the bot claims them for that session; every other session stays in Web and gets a text notice after 15 seconds.
 - Main menu with account balance, workspace, session, context usage and colored buttons.
+- Context percentage matches the Web meter, including right after compaction.
+- Draft sessions are hidden and reused, so pressing **New session** twice does not create duplicates; the current session is marked `✅`.
 - Sound on/off per chat, history compaction via `/compact`, and a confirmed stop.
 - Admin screen with log download and remote Harness restart.
-- Russian or English UI, chosen from the Telegram client language (`ru*` → Russian, otherwise English).
+- Russian or English UI automatically, chosen from the Telegram interface language (`ru*` → Russian, any other → English). Menus, buttons, progress, questions, approvals and command descriptions follow it; the Web settings page follows the Web UI locale.
+
+## Screenshots
+
+![Telegram main menu in Russian](https://raw.githubusercontent.com/shliamb/HarnessBot/main/images/telegram-menu-ru.jpg)
+
+The main menu in Russian: balance, active workspace and session, context usage, and action buttons.
+
+## What's new
+
+- **0.2.6 — routing.** Questions and approvals belong to the Session currently open in Telegram. Other Sessions stay in Web, and after 15 seconds the bot sends a text notice with the workspace and Session name.
+- **0.2.5 — context and sessions.** The context percentage now matches Web after compaction (`projectedTokens`), empty draft Sessions are reused and hidden, and the current Session is marked `✅`.
+- **Languages.** The whole bot follows Telegram's interface language: `ru*` → Russian, any other → English. The binding locale is refreshed on every update, so a language change applies to progress, answers, questions and approvals immediately.
 
 ## Requirements
 
@@ -28,6 +43,13 @@ Telegram bridge for **DeepSeek Harness**. The plugin runs inside the Harness Hos
 - A Telegram bot token from [@BotFather](https://t.me/BotFather).
 - Your numeric Telegram user ID, for example from [@userinfobot](https://t.me/userinfobot).
 - A running Host. One bot token can be polled by only one Host process at a time (otherwise Telegram returns `409 Conflict`).
+
+## Stack
+
+- DeepSeek Harness `web` profile, installed as an external Cordis bundle (`cordis.patch.yml`).
+- TypeScript on Node.js `>= 24.9`; grammY for long polling.
+- React settings page registered through DSH client slots.
+- No runtime imports of `@deepseek-ai/dsh-*`: Host services are described by local types.
 
 ## Installation
 
@@ -160,7 +182,7 @@ On a fresh Host start the bot sends the admin a single **“Harness is online”
 
 ### Commands
 
-Only `/start` is shown in Telegram's command menu. The other commands are hidden but still work when typed manually.
+Only `/start` is shown in Telegram's command menu. `/admin` is additionally scoped to the admin chat; the other commands are hidden but still work when typed manually.
 
 | Command | Description |
 | --- | --- |
@@ -173,6 +195,10 @@ Only `/start` is shown in Telegram's command menu. The other commands are hidden
 | `/logs` | Send the log tail as a document (admin only). |
 
 Final answers are sent as separate rich messages. Long text is split into parts that fit Telegram's message limit. If rich formatting fails, the plugin retries with rich HTML and then with plain text, so the answer is not lost.
+
+### Languages
+
+The bot follows Telegram's interface language: a `ru*` code selects Russian, any other code selects English. The binding locale is refreshed on every update, so progress, final answers, questions and approvals switch immediately after you change Telegram's language. Command descriptions use the same rule. The Web settings page follows the Web UI locale. Agent-produced text is left as the agent wrote it.
 
 ### Workspaces and sessions
 
@@ -202,7 +228,7 @@ Turn tracking lives in Host memory. If the Host is restarted in the middle of a 
 
 ### Approvals and questions
 
-When the agent requests a tool approval, the bot sends an inline **Allow** / **Deny** keyboard. When the agent asks a question with predefined options, the answers are inline buttons as well. Requests time out after 10 minutes.
+When the agent requests a tool approval, the bot sends an inline **Allow** / **Deny** keyboard. When the agent asks a question with predefined options, the answers are inline buttons as well. In Telegram the card is closed after 10 minutes; an unanswered question is returned as skipped.
 
 Approvals and questions are answered for the bound session. The bot asks one question at a time. For a single-select question, tapping an option answers immediately; for a multi-select question, toggle the options and tap **Done**. Typing text while a question is open sends it as the custom answer (for multi-select it supplements the selected options), and **Skip** leaves the question unanswered. While a question or approval is open, ordinary text is not queued as a new prompt.
 
@@ -285,6 +311,7 @@ pnpm pack --pack-destination dist
 src/index.ts          Host plugin: config, bot runtime, menus, commands
 src/client/index.tsx  Web settings page (token + admin ID)
 src/client/locales.ts Russian and English UI strings
+images/               README screenshots
 src/state/index.ts    Chat bindings in the storageDomain
 src/logging/index.ts  JSONL file log with rotation
 src/*/SPEC.md         Module contracts and data formats
@@ -301,13 +328,14 @@ dist/                 Prebuilt install archive
 - Web settings expose only the token and the admin ID; `lowBalanceUsd`, `rich` and `apiRoot` are configured through `cordis.patch.yml`.
 - No voice or file handling: Telegram transcribes voice messages itself.
 - No proxy configuration.
-- Approvals and questions are tied to the bound session. An unbound or unsupported question is answered in the Web UI; Telegram supports single-select, multi-select, custom text and skip.
+- Questions and approvals for the active Telegram session appear only in Telegram; other sessions stay in Web with a delayed text notice. Telegram supports single-select, multi-select, custom text and skip.
 - Progress tracking is in memory, so a Host restart in the middle of a turn can leave a stale progress message.
 
 ## Roadmap
 
-- Phase 2.2: `/history`, reply routing, completion notifications for other sessions.
-- Phase 3.2: npm package and listing in the plugin catalog.
+- Done in 0.2.5: context meter from `projectedTokens`, draft-session reuse, `✅` current session, English command fallback, locale sync.
+- Done in 0.2.6: active-session routing for questions and approvals, 15-second Web-waiting text notice, diagnostics.
+- Next: remove the redundant question-keyboard clear call; `/history`; reply routing; completion notifications for other sessions; plugin catalog listing.
 
 ## License
 

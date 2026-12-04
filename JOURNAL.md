@@ -16,3 +16,4 @@
 [2026-12-03 19:26] [release] Опубликован @shliamb/dsh-telegram-bot@0.2.1 в npm; профиль web переключён с link на registry, UI и настройки проверены; для загрузки npm-копии нужен рестарт Host.
 [2026-12-04 01:12] [telegram-bot] Исправлен поток вопросов: по одному, multi-select, свой текст и пропуск; текст при вопросе больше не уходит в очередь; батчи сериализуются. Опубликован и установлен 0.2.4, нужен рестарт Host.
 [2026-12-04 11:26] [src/index.ts] Released 0.2.5: projectedTokens context meter, draft-session reuse/hidden picker with ✅ current, default English command scope, binding locale sync, i18n audit.
+[2026-12-04 12:35] [src/index.ts] Released 0.2.6: prepended question/approval listeners, active-Telegram-session routing, 15s Web-waiting text notices with workspace/session (admin fallback), logs; npm and profile updated, Host restart pending.
