@@ -8,9 +8,9 @@
 
 0.2.6: вопросы/approval забирает только активная в Telegram сессия (`prepend` + `activeSessionId`); остальные идут в Web, а через 15 с без ответа бот присылает текст «В Web ожидается ответ/подтверждение» с workspace/session. Активная сессия в Web карточку не показывает.
 
-0.2.8: локальный `InlineKeyboard` вместо импорта из grammY; после reload плагина browser-entry grammY не отдаёт `InlineKeyboard`, из-за чего меню/вопросы падали с `InlineKeyboard is not a constructor`. Сборщик строит стандартный `inline_keyboard`.
-
 0.2.7: процент берётся из `sessionProjections.snapshot(..., ['contextPressure'])` (`projectedTokens ?? pressureTokens`), потому что `tokenMeter.contextPressure()` отдаёт только `pressureTokens`; 15-сек кэш удалён, `/start`/`/menu`/«Домой»/`/status` обновляют баланс и контекст. При нажатии «Сжать» карточка сразу становится «Ожидайте» без кнопок; после сжатия показывается новый процент. Удалён лишний clear клавиатуры вопроса.
+
+0.2.8: локальный `InlineKeyboard` вместо импорта из grammY; после reload плагина browser-entry grammY не отдаёт `InlineKeyboard`, из-за чего меню/вопросы падали с `InlineKeyboard is not a constructor`. Сборщик строит стандартный `inline_keyboard`.
 
 ## Модули
 
