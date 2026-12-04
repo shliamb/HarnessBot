@@ -34,7 +34,7 @@ The main menu in Russian: balance, active workspace and session, context usage, 
 
 - **0.2.7 — fresh context and calm compaction.** The menu reads the projection view (`projectedTokens`), so the percentage is correct immediately after compaction and on every `/start`; pressing **Compact** replaces the confirmation with a waiting message and removes the buttons.
 - **0.2.6 — routing.** Questions and approvals belong to the Session currently open in Telegram. Other Sessions stay in Web, and after 15 seconds the bot sends a text notice with the workspace and Session name.
-- **0.2.5 — context and sessions.** The context percentage now matches Web after compaction (`projectedTokens`), empty draft Sessions are reused and hidden, and the current Session is marked `✅`.
+- **0.2.5 — sessions and context groundwork.** Empty draft Sessions are reused and hidden, and the current Session is marked `✅`; the context-meter fix landed in 0.2.7.
 - **Languages.** The whole bot follows Telegram's interface language: `ru*` → Russian, any other → English. The binding locale is refreshed on every update, so a language change applies to progress, answers, questions and approvals immediately.
 
 ## Requirements
