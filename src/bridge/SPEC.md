@@ -18,6 +18,8 @@
 - Переиспользование пустого черновика сессии вместо создания дубля.
 - Понятные ошибки на языке пользователя.
 
+- Текст «В Web ожидается ответ/подтверждение: workspace / session» для неактивных запросов, если Web не ответил за 15 с; уведомление не забирает запрос.
+
 ## Логика (Вариации)
 
 1. Привязка: `chatId → activeWorkspaceId/activeSessionId`.
@@ -68,6 +70,8 @@
 - После `turn/end`: проверка низкого баланса (USD ≤ threshold, не чаще 6 ч).
 
 - `runCompact` вызывает preset-команду `/compact` через `commands`, потому что корневой `compaction-basic` в web-профиле отключён, а сервис живёт в scope preset.
+
+9. Интерактив: listeners `user-questions/request`/`approval/request` регистрируются с `prepend: true`. Запрос забирает Telegram только при `binding.activeSessionId === sessionId`; иначе `next()` в Web, а через 15 с без ответа — текст в Telegram с workspace/session (непривязанная — в админ-чат). Это не даёт Web-answerer перехватить вопрос активной Telegram-сессии.
 
 ## Обработка ошибок
 

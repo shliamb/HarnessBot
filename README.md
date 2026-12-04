@@ -59,13 +59,13 @@ Adding a new bundle requires a Host restart. Chat sessions and bindings survive 
 The repository also contains a ready-to-install archive:
 
 ```text
-dist/shliamb-dsh-telegram-bot-0.2.5.tgz
+dist/shliamb-dsh-telegram-bot-0.2.6.tgz
 ```
 
 If the `dsh` CLI is on your `PATH`, run this from the repository root:
 
 ```bash
-dsh plugin --profile web add ./dist/shliamb-dsh-telegram-bot-0.2.5.tgz
+dsh plugin --profile web add ./dist/shliamb-dsh-telegram-bot-0.2.6.tgz
 dsh web
 ```
 
@@ -73,7 +73,7 @@ If you run Harness from a source checkout, use `pnpm dsh` from that checkout and
 
 ```bash
 cd /path/to/deepseek-harness
-pnpm dsh plugin --profile web add /path/to/HarnessBot/dist/shliamb-dsh-telegram-bot-0.2.5.tgz
+pnpm dsh plugin --profile web add /path/to/HarnessBot/dist/shliamb-dsh-telegram-bot-0.2.6.tgz
 pnpm dsh web
 ```
 
@@ -205,6 +205,8 @@ Turn tracking lives in Host memory. If the Host is restarted in the middle of a 
 When the agent requests a tool approval, the bot sends an inline **Allow** / **Deny** keyboard. When the agent asks a question with predefined options, the answers are inline buttons as well. Requests time out after 10 minutes.
 
 Approvals and questions are answered for the bound session. The bot asks one question at a time. For a single-select question, tapping an option answers immediately; for a multi-select question, toggle the options and tap **Done**. Typing text while a question is open sends it as the custom answer (for multi-select it supplements the selected options), and **Skip** leaves the question unanswered. While a question or approval is open, ordinary text is not queued as a new prompt.
+
+Where the prompt appears is decided by the Telegram binding. If the request belongs to the Session currently open in the bot, Telegram claims it and shows the buttons. Any other Session keeps the prompt in Web; if Web has not settled it within 15 seconds, the bot sends a plain text notice naming the workspace and Session. This keeps Web as the primary surface while a deliberately opened Telegram Session takes over its own questions and approvals.
 
 ### Compaction, sound and stop
 

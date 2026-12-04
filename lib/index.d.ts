@@ -70,6 +70,10 @@ interface DshSessionEvent {
     readonly type: string;
     readonly data: Record<string, unknown>;
 }
+interface ListenerOptions {
+    /** Add this listener ahead of listeners registered earlier for the event. */
+    prepend?: boolean;
+}
 interface HarnessContext {
     readonly logger: Logger;
     get(name: string): unknown;
@@ -77,8 +81,8 @@ interface HarnessContext {
     on(event: 'session/event', listener: (session: DshSession, event: DshSessionEvent) => void): () => void;
     on(event: 'credentials/reference-updated', listener: (ref: string) => void): () => void;
     on(event: 'settings/document-updated', listener: (namespace: string, revision: number) => void): () => void;
-    on(event: 'approval/request', listener: (request: ApprovalRequest, next: () => Promise<ApprovalOutcome>) => Promise<ApprovalOutcome>): () => void;
-    on(event: 'user-questions/request', listener: (request: AskQuestionRequest, next: () => Promise<AskQuestionAnswer>) => Promise<AskQuestionAnswer>): () => void;
+    on(event: 'approval/request', listener: (request: ApprovalRequest, next: () => Promise<ApprovalOutcome>) => Promise<ApprovalOutcome>, options?: ListenerOptions): () => void;
+    on(event: 'user-questions/request', listener: (request: AskQuestionRequest, next: () => Promise<AskQuestionAnswer>) => Promise<AskQuestionAnswer>, options?: ListenerOptions): () => void;
 }
 /**
  * Loader/settings schema. Only `adminUserId` is volatile: it is the one field

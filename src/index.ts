@@ -174,6 +174,11 @@ interface DshSessionEvent {
   readonly data: Record<string, unknown>
 }
 
+interface ListenerOptions {
+  /** Add this listener ahead of listeners registered earlier for the event. */
+  prepend?: boolean
+}
+
 interface HarnessContext {
   readonly logger: Logger
   get(name: string): unknown
@@ -184,10 +189,12 @@ interface HarnessContext {
   on(
     event: 'approval/request',
     listener: (request: ApprovalRequest, next: () => Promise<ApprovalOutcome>) => Promise<ApprovalOutcome>,
+    options?: ListenerOptions,
   ): () => void
   on(
     event: 'user-questions/request',
     listener: (request: AskQuestionRequest, next: () => Promise<AskQuestionAnswer>) => Promise<AskQuestionAnswer>,
+    options?: ListenerOptions,
   ): () => void
 }
 
@@ -332,6 +339,9 @@ const STRINGS = {
     selectSession: 'Выбери сессию:',
     noSessions: 'В этом пространстве пока нет сессий. Нажми «Новая сессия» или просто напиши текст.',
     sessionLegend: '✅ — текущая, 🟢 — работает, ⚪ — ожидает',
+    webWaitingQuestion: '⏳ В Web ожидается ответ',
+    webWaitingApproval: '⏳ В Web ожидается подтверждение',
+    webWaitingHint: 'Открой Web, чтобы продолжить.',
     sessions: '🔄 Сессии',
     backToWorkspaces: '◀️ Пространства',
     newSession: '➕ Новая сессия',
@@ -446,6 +456,9 @@ const STRINGS = {
     selectSession: 'Choose a session:',
     noSessions: 'No sessions in this workspace yet. Tap New session or just send text.',
     sessionLegend: '✅ current, 🟢 running, ⚪ idle',
+    webWaitingQuestion: '⏳ Web is waiting for an answer',
+    webWaitingApproval: '⏳ Web is waiting for approval',
+    webWaitingHint: 'Open Web to continue.',
     sessions: '🔄 Sessions',
     backToWorkspaces: '◀️ Workspaces',
     newSession: '➕ New session',
@@ -1189,15 +1202,46 @@ async function handleApproval(
   next: () => Promise<ApprovalOutcome>,
 ): Promise<ApprovalOutcome> {
   if (request.signal?.aborted === true) return 'cancelled'
-  const chatIdRaw = chatForSession(runtime, request.agent.session.id)
-  if (chatIdRaw === undefined) return next()
-  const chatId = Number(chatIdRaw)
-  if (!Number.isSafeInteger(chatId)) return next()
-  const binding = runtime.store.get(chatIdRaw)
+  const sessionId = request.agent.session.id
+  const target = answerTargetForSession(runtime, sessionId)
+  if (target === undefined) {
+    runtime.logger.info('approval-delegated', 'session is not bound to a Telegram chat', {
+      sessionId,
+      toolName: request.toolName,
+      reason: 'unbound',
+    })
+    const answer = next()
+    scheduleWebWaitingNotice(runtime, undefined, sessionId, 'approval', answer, request.toolName)
+    return answer
+  }
+  const { chatId, binding, active } = target
   const locale = binding?.locale ?? 'ru'
+  if (!active) {
+    runtime.logger.info('approval-delegated', 'session is not active in Telegram', {
+      chatId,
+      sessionId,
+      toolName: request.toolName,
+      reason: 'not-active',
+    })
+    const answer = next()
+    scheduleWebWaitingNotice(runtime, target, sessionId, 'approval', answer, request.toolName)
+    return answer
+  }
+  runtime.logger.info('approval-claimed', 'approval claimed for Telegram', {
+    chatId,
+    sessionId,
+    toolName: request.toolName,
+  })
   const token = randomUUID().slice(0, 8)
   const messageId = await sendRich(runtime, chatId, buildApprovalView(request, token, locale), binding?.sound === false)
-  if (messageId === undefined) return next()
+  if (messageId === undefined) {
+    runtime.logger.info('approval-delegated', 'could not send approval to Telegram', {
+      chatId,
+      sessionId,
+      reason: 'send-failed',
+    })
+    return next()
+  }
 
   return await new Promise<ApprovalOutcome>((resolve) => {
     let settled = false
@@ -1339,20 +1383,46 @@ async function handleQuestion(
   request: AskQuestionRequest,
   next: () => Promise<AskQuestionAnswer>,
 ): Promise<AskQuestionAnswer> {
-  if (request.agent === undefined) return next()
+  if (request.agent === undefined) {
+    runtime.logger.info('question-delegated', 'question has no owning agent', { reason: 'no-agent' })
+    return next()
+  }
   if (request.questions.length === 0) return next()
   const aborted = (): boolean => request.signal?.aborted === true
   const skippedAll = (): AskQuestionAnswer => ({
     answers: request.questions.map(question => ({ id: question.id, selected: [] })),
   })
   if (aborted()) return skippedAll()
-  const chatIdRaw = chatForSession(runtime, request.agent.session.id)
-  if (chatIdRaw === undefined) return next()
-  const chatId = Number(chatIdRaw)
-  if (!Number.isSafeInteger(chatId)) return next()
-  const binding = runtime.store.get(chatIdRaw)
+  const sessionId = request.agent.session.id
+  const target = answerTargetForSession(runtime, sessionId)
+  if (target === undefined) {
+    runtime.logger.info('question-delegated', 'session is not bound to a Telegram chat', {
+      sessionId,
+      reason: 'unbound',
+    })
+    const answer = next()
+    scheduleWebWaitingNotice(runtime, undefined, sessionId, 'question', answer)
+    return answer
+  }
+  const { chatId, binding, active } = target
   const locale = binding?.locale ?? 'ru'
   const silent = binding?.sound === false
+  if (!active) {
+    runtime.logger.info('question-delegated', 'session is not active in Telegram', {
+      chatId,
+      sessionId,
+      reason: 'not-active',
+      questions: request.questions.length,
+    })
+    const answer = next()
+    scheduleWebWaitingNotice(runtime, target, sessionId, 'question', answer)
+    return answer
+  }
+  runtime.logger.info('question-claimed', 'question claimed for Telegram', {
+    chatId,
+    sessionId,
+    questions: request.questions.length,
+  })
 
   // Serialize whole question batches per chat. A second Session can ask while
   // the first batch is between questions; let it wait for the visible batch
@@ -1361,7 +1431,7 @@ async function handleQuestion(
   if (previousBatch !== undefined) {
     runtime.logger.info('question-batch-queued', 'waiting for the visible question batch', {
       chatId,
-      sessionId: request.agent.session.id,
+      sessionId,
     })
     await previousBatch
     if (aborted()) return skippedAll()
@@ -1380,9 +1450,16 @@ async function handleQuestion(
         continue
       }
       try {
-        const item = await askQuestion(runtime, chatId, request.agent.session.id, locale, question, index, request.questions.length, silent, request.signal, deadline)
+        const item = await askQuestion(runtime, chatId, sessionId, locale, question, index, request.questions.length, silent, request.signal, deadline)
         if (item === undefined) {
-          if (answers.length === 0) return next()
+          if (answers.length === 0) {
+            runtime.logger.info('question-delegated', 'could not send question to Telegram', {
+              chatId,
+              sessionId,
+              reason: 'send-failed',
+            })
+            return next()
+          }
           answers.push({ id: question.id, selected: [] })
         } else {
           answers.push(item)
@@ -1390,7 +1467,7 @@ async function handleQuestion(
       } catch (error: unknown) {
         runtime.logger.error('question-failed', messageOf(error), {
           chatId,
-          sessionId: request.agent.session.id,
+          sessionId,
           questionId: question.id,
         })
         answers.push({ id: question.id, selected: [] })
@@ -1941,6 +2018,92 @@ function chatForSession(runtime: BotRuntime, sessionId: string): string | undefi
   return runtime.store.sessionChat(sessionId)
 }
 
+interface AnswerTarget {
+  readonly chatId: number
+  readonly binding: ChatBinding | undefined
+  /** Whether this exact Session is the one currently open in the Telegram chat. */
+  readonly active: boolean
+}
+
+function answerTargetForSession(runtime: BotRuntime, sessionId: string): AnswerTarget | undefined {
+  const chatIdRaw = chatForSession(runtime, sessionId)
+  if (chatIdRaw === undefined) return undefined
+  const chatId = Number(chatIdRaw)
+  if (!Number.isSafeInteger(chatId)) return undefined
+  const binding = runtime.store.get(chatIdRaw)
+  return { chatId, binding, active: binding?.activeSessionId === sessionId }
+}
+
+function workspaceTitleFor(runtime: BotRuntime, sessionId: string): string | undefined {
+  return runtime.workspaces.list().find(workspace => workspace.sessionIds.includes(sessionId))?.title
+}
+
+/**
+ * Tell the Telegram chat that a question or approval for another Session is
+ * waiting in Web. This never claims the request: the Web answerer still gets it
+ * through `next()`.
+ */
+async function notifyWebWaiting(
+  runtime: BotRuntime,
+  target: AnswerTarget,
+  locale: Locale,
+  sessionId: string,
+  kind: 'question' | 'approval',
+  toolName?: string,
+): Promise<void> {
+  const workspace = workspaceTitleFor(runtime, sessionId) ?? '—'
+  const place = `${workspace} / ${t(locale, 'session')} ${sessionId.slice(0, 8)}`
+  const head = kind === 'question' ? t(locale, 'webWaitingQuestion') : t(locale, 'webWaitingApproval')
+  const subject = kind === 'approval' && toolName !== undefined ? ` (${toolName})` : ''
+  const text = `${head}${subject}: ${place}\n${t(locale, 'webWaitingHint')}`
+  await sendPlain(runtime, target.chatId, text, target.binding?.sound === false)
+}
+
+/** Sessions without their own Telegram route still report to the admin chat. */
+function webNoticeTarget(runtime: BotRuntime, target: AnswerTarget | undefined): AnswerTarget | undefined {
+  if (target !== undefined) return target
+  const admin = runtime.adminUserId
+  if (admin === undefined) return undefined
+  return { chatId: admin, binding: runtime.store.get(String(admin)), active: false }
+}
+
+const WEB_WAITING_NOTICE_MS = 15_000
+
+/**
+ * Ping the Telegram chat only when Web has not settled the request quickly.
+ * If the user is already answering in Web, the notice is cancelled, so the
+ * bot does not duplicate every Web card.
+ */
+function scheduleWebWaitingNotice(
+  runtime: BotRuntime,
+  target: AnswerTarget | undefined,
+  sessionId: string,
+  kind: 'question' | 'approval',
+  answered: Promise<unknown>,
+  toolName?: string,
+  delayMs: number = WEB_WAITING_NOTICE_MS,
+): void {
+  const noticeTarget = webNoticeTarget(runtime, target)
+  if (noticeTarget === undefined) return
+  const locale = noticeTarget.binding?.locale ?? 'ru'
+  let settled = false
+  const timer = setTimeout(() => {
+    if (settled) return
+    runtime.logger.info('web-waiting-notice', 'notifying Telegram about a Web request', {
+      chatId: noticeTarget.chatId,
+      sessionId,
+      kind,
+      ...(toolName === undefined ? {} : { toolName }),
+    })
+    void notifyWebWaiting(runtime, noticeTarget, locale, sessionId, kind, toolName)
+  }, delayMs)
+  timer.unref?.()
+  void answered.then(
+    () => { settled = true; clearTimeout(timer) },
+    () => { settled = true; clearTimeout(timer) },
+  )
+}
+
 async function handleSessionEvent(runtime: BotRuntime, session: DshSession, event: DshSessionEvent): Promise<void> {
   if (session.header.origin === 'subagent') return
   const chatIdRaw = chatForSession(runtime, session.id)
@@ -2097,8 +2260,11 @@ async function runBot(
       logger.error('event-failed', messageOf(error), { sessionId: session.id, event: event.type })
     })
   }))
-  disposers.push(ctx.on('approval/request', (request, next) => handleApproval(runtime, request, next)))
-  disposers.push(ctx.on('user-questions/request', (request, next) => handleQuestion(runtime, request, next)))
+  // Answerers run as a waterfall, and the Web bridge is registered earlier.
+  // Prepending lets the bot decide first: it claims questions for the active
+  // Telegram Session and delegates everything else to Web.
+  disposers.push(ctx.on('approval/request', (request, next) => handleApproval(runtime, request, next), { prepend: true }))
+  disposers.push(ctx.on('user-questions/request', (request, next) => handleQuestion(runtime, request, next), { prepend: true }))
 
   // Log Telegram API failures once per method per 30 seconds; polling can
   // otherwise flood the file during a network outage.
