@@ -17,3 +17,4 @@
 [2026-12-04 01:12] [telegram-bot] Исправлен поток вопросов: по одному, multi-select, свой текст и пропуск; текст при вопросе больше не уходит в очередь; батчи сериализуются. Опубликован и установлен 0.2.4, нужен рестарт Host.
 [2026-12-04 11:26] [src/index.ts] Released 0.2.5: projectedTokens context meter, draft-session reuse/hidden picker with ✅ current, default English command scope, binding locale sync, i18n audit.
 [2026-12-04 12:35] [src/index.ts] Released 0.2.6: prepended question/approval listeners, active-Telegram-session routing, 15s Web-waiting text notices with workspace/session (admin fallback), logs; npm and profile updated, Host restart pending.
+[2026-12-04 13:11] [src/index.ts] Released 0.2.7: context percent from sessionProjections projection view (projectedTokens), removed 15s cache and forced menu/status refresh; compact shows waiting state without buttons; removed redundant question keyboard clear; npm published and profile updated.
