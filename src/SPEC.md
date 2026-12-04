@@ -28,6 +28,10 @@
 
 - Отдельные сообщения вопросов агента: варианты кнопками, «Свой ответ», «Пропустить»; результат редактируется на месте.
 
+- Rich-меню с H1-балансом (два знака после запятой), пространством, сессией, контекстом и цветными кнопками.
+- Одно редактируемое progress-сообщение, финальный rich-текст частями по 3800 символов.
+- Процент контекста из `projectedTokens ?? pressureTokens`; список сессий без пустых черновиков, текущая сессия помечена `✅`.
+
 ## Логика (Вариации)
 
 1. Валидировать конфиг: allowlist может быть пустым, админ опционален (до настройки).
@@ -35,19 +39,20 @@
 3. Вычислить админа: `config.adminUserId` (volatile) или первый `allowedUserIds`; админ всегда добавляется в allowlist.
 4. Открыть `BindingStore` в домене `telegram_bridge`; при ошибке — memory-only.
 5. Создать `BotRuntime`, подписаться на `session/event`, `approval/request`, `user-questions/request`.
-6. Установить команды: в нижнем меню только `/start`; `/admin` — chat-scope только для админа.
-7. На свежем старте процесса (uptime < 180 с) отправить админу rich-приветствие; при HMR не дублировать.
-8. `/start` и `/menu` — один rich-экран; текст уходит в `sessionController.prompt` с `requestId`.
-9. Сжатие: idle-проверка → `commands.execute(agent, '/compact')`; context-кэш сбрасывается.
-10. Баланс: `accountController.getBalance`, кэш 60 с, два знака после запятой.
-11. Стоп: подтверждение в rich-меню, затем `agent.cancel({ kind: 'user' })`.
-12. `/admin`: лог документом; перезапуск Harness после подтверждения — фоновый re-exec через `pnpm dsh web --no-open` (не сырой Node, иначе pnpm-разрешение модулей теряется).
-13. Runtime перезапускается по `credentials/reference-updated` (токен) и `settings/document-updated` (ID админа); `start()` перечитывает volatile-конфиг.
-14. Клиентская страница сохраняет токен в credentials через write-only remote и ID админа в config form; после этого host перезапускает polling.
-15. При HMR/reload — остановить старый runtime, поднять новый; привязки сохраняются.
-16. Звук: `ChatBinding.sound`; при выключенном — `disable_notification: true` для ответов, progress и приветствия.
-
-16. `user-questions/request` для привязанной сессии показывает вопросы в Telegram по одному: single-select — кнопки, multi-select — toggle + «Готово», без options — только текст; «Свой ответ» и текст при открытом вопросе уходят как `custom`, «Пропустить» — пустой `selected`. Пока вопрос/approval открыт, текст не ставится в очередь как новый prompt. Неподдерживаемый/непривязанный вопрос уходит в Web через `next()`.
+6. Установить команды: дефолтный список — английский `/start` (fallback для любого не-ru языка), отдельные ru/en списки; `/admin` — chat-scope только для админа (дефолтный, ru, en).
+7. Язык каждого ответа — `ru*` → ru, иначе en. На каждом разрешённом update локаль привязки синхронизируется с языком Telegram, чтобы события хода использовали актуальный язык.
+8. На свежем старте процесса (uptime < 180 с) отправить админу rich-приветствие; при HMR не дублировать.
+9. `/start` и `/menu` — один rich-экран; текст уходит в `sessionController.prompt` с `requestId`.
+10. Сессии: пустые (`blank`) черновики скрыты из picker; «Новая сессия» переиспользует существующий черновик через `create({ workspaceId, sessionId })`; текущая помечается `✅`.
+11. Сжатие: idle-проверка → `commands.execute(agent, '/compact')`; context-кэш сбрасывается; процент считается по `projectedTokens ?? pressureTokens` и показывается после сжатия. `compaction/end` также сбрасывает кэш (сжатие из Web).
+12. Баланс: `accountController.getBalance`, кэш 60 с, два знака после запятой.
+13. Стоп: подтверждение в rich-меню, затем `agent.cancel({ kind: 'user' })`.
+14. `/admin`: лог документом; перезапуск Harness после подтверждения — фоновый re-exec через `pnpm dsh web --no-open` (не сырой Node, иначе pnpm-разрешение модулей теряется).
+15. Runtime перезапускается по `credentials/reference-updated` (токен) и `settings/document-updated` (ID админа); `start()` перечитывает volatile-конфиг.
+16. Клиентская страница сохраняет токен в credentials через write-only remote и ID админа в config form; после этого host перезапускает polling.
+17. При HMR/reload — остановить старый runtime, поднять новый; привязки сохраняются.
+18. Звук: `ChatBinding.sound`; при выключенном — `disable_notification: true` для ответов, progress и приветствия.
+19. `user-questions/request` для привязанной сессии показывает вопросы в Telegram по одному: single-select — кнопки, multi-select — toggle + «Готово», без options — только текст; «Свой ответ» и текст при открытом вопросе уходят как `custom`, «Пропустить» — пустой `selected`. Пока вопрос/approval открыт, текст не ставится в очередь как новый prompt. Неподдерживаемый/непривязанный вопрос уходит в Web через `next()`.
 
 ## Обработка ошибок
 

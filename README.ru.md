@@ -59,13 +59,13 @@ pnpm dsh web
 В репозитории также лежит готовый к установке архив:
 
 ```text
-dist/shliamb-dsh-telegram-bot-0.2.4.tgz
+dist/shliamb-dsh-telegram-bot-0.2.5.tgz
 ```
 
 Если команда `dsh` доступна в `PATH`, выполните из корня репозитория:
 
 ```bash
-dsh plugin --profile web add ./dist/shliamb-dsh-telegram-bot-0.2.4.tgz
+dsh plugin --profile web add ./dist/shliamb-dsh-telegram-bot-0.2.5.tgz
 dsh web
 ```
 
@@ -73,7 +73,7 @@ dsh web
 
 ```bash
 cd /path/to/deepseek-harness
-pnpm dsh plugin --profile web add /path/to/HarnessBot/dist/shliamb-dsh-telegram-bot-0.2.4.tgz
+pnpm dsh plugin --profile web add /path/to/HarnessBot/dist/shliamb-dsh-telegram-bot-0.2.5.tgz
 pnpm dsh web
 ```
 
@@ -179,7 +179,8 @@ ID админа хранится в конфиге плагина. Если `all
 После выбора пространства:
 
 - если сессия одна — она выбирается автоматически;
-- если сессий несколько — появляется inline-список `🟢`/`⚪` с названиями;
+- если сессий несколько — появляется inline-список: `✅` — текущая, `🟢` — работает, `⚪` — ожидает;
+- пустые черновики сессий скрыты и переиспользуются кнопкой «Новая сессия», поэтому повторное нажатие не плодит дубли;
 - если сессий нет — новая создаётся при первом сообщении.
 
 Текст, отправленный до выбора сессии, не теряется: он ждёт в `pendingPrompt` и уходит после выбора.

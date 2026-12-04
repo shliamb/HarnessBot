@@ -59,13 +59,13 @@ Adding a new bundle requires a Host restart. Chat sessions and bindings survive 
 The repository also contains a ready-to-install archive:
 
 ```text
-dist/shliamb-dsh-telegram-bot-0.2.4.tgz
+dist/shliamb-dsh-telegram-bot-0.2.5.tgz
 ```
 
 If the `dsh` CLI is on your `PATH`, run this from the repository root:
 
 ```bash
-dsh plugin --profile web add ./dist/shliamb-dsh-telegram-bot-0.2.4.tgz
+dsh plugin --profile web add ./dist/shliamb-dsh-telegram-bot-0.2.5.tgz
 dsh web
 ```
 
@@ -73,7 +73,7 @@ If you run Harness from a source checkout, use `pnpm dsh` from that checkout and
 
 ```bash
 cd /path/to/deepseek-harness
-pnpm dsh plugin --profile web add /path/to/HarnessBot/dist/shliamb-dsh-telegram-bot-0.2.4.tgz
+pnpm dsh plugin --profile web add /path/to/HarnessBot/dist/shliamb-dsh-telegram-bot-0.2.5.tgz
 pnpm dsh web
 ```
 
@@ -179,7 +179,8 @@ Final answers are sent as separate rich messages. Long text is split into parts 
 After you choose a workspace:
 
 - if it has one session, that session is selected automatically;
-- if it has several, an inline picker with `🟢`/`⚪` and session titles appears;
+- if it has several, an inline picker appears: `✅` is the current session, `🟢` is running and `⚪` is idle;
+- empty draft sessions are hidden and reused by **New session**, so pressing it twice does not create duplicates;
 - if it has none, a session is created when you send the first message.
 
 Text sent before a session is selected is not lost: it waits in `pendingPrompt` and is submitted after the selection.
