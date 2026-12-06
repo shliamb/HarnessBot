@@ -115,6 +115,22 @@ interface SessionProjections {
   }
 }
 
+/**
+ * Read-only view over a Session's current model surface, used to replay the
+ * last assistant answer when a chat opens a Session. This never prompts the
+ * model and costs no tokens.
+ */
+interface SurfaceEvent {
+  readonly type: string
+  readonly seq: number
+  readonly time: number
+  readonly data: Record<string, unknown>
+}
+
+interface SessionQuery {
+  readSurface(sessionId: string): Promise<{ events: SurfaceEvent[] }>
+}
+
 interface CommandExecution {
   readonly result: {
     readonly kind: 'success' | 'error'
@@ -211,6 +227,7 @@ interface DshSession {
 
 interface DshSessionEvent {
   readonly type: string
+  readonly seq?: number
   readonly data: Record<string, unknown>
 }
 
@@ -329,6 +346,7 @@ interface BotRuntime {
   readonly account: AccountController | undefined
   readonly tokenMeter: TokenMeter | undefined
   readonly sessionProjections: SessionProjections | undefined
+  readonly sessionQuery: SessionQuery | undefined
   readonly commands: CommandsService | undefined
   readonly adminUserId: number | undefined
   readonly allowedUserIds: readonly number[]
@@ -344,6 +362,7 @@ interface BotRuntime {
   readonly questionQueues: Map<number, Promise<void>>
   readonly balanceCache: BalanceCache
   readonly lowBalanceWarnedAt: Map<number, number>
+  readonly answerQueues: Map<string, Promise<void>>
   readonly rich: boolean
   readonly lowBalanceUsd: number
 }
@@ -1919,12 +1938,15 @@ async function chooseWorkspace(
   userId: number,
   workspace: Workspace,
   locale: Locale,
-): Promise<{ text: string; keyboard: InlineKeyboard }> {
+): Promise<{ view: { text: string; keyboard: InlineKeyboard }; openedSessionId?: string }> {
   const sessions = await listSessions(runtime, workspace)
   const visible = visibleSessions(sessions)
   const only = visible.length === 1 ? visible[0]! : visible.length === 0 && sessions.length === 1 ? sessions[0]! : undefined
   if (only !== undefined) {
-    return activateSession(runtime, chatId, userId, workspace, only.sessionId, sessionTitle(only, locale), locale)
+    return {
+      view: await activateSession(runtime, chatId, userId, workspace, only.sessionId, sessionTitle(only, locale), locale),
+      openedSessionId: only.sessionId,
+    }
   }
   await runtime.store.set({
     chatId: String(chatId),
@@ -1934,7 +1956,7 @@ async function chooseWorkspace(
     updatedAt: Date.now(),
   })
   runtime.pendingPrompt.delete(chatId)
-  return buildSessionsView(workspace, sessions, locale)
+  return { view: buildSessionsView(workspace, sessions, locale) }
 }
 
 async function createSessionForWorkspace(
@@ -2029,11 +2051,14 @@ function clearProgress(runtime: BotRuntime, sessionId: string): void {
   runtime.progress.delete(sessionId)
 }
 
-async function sendText(runtime: BotRuntime, chatId: number, text: string, silent = false): Promise<void> {
+async function sendText(runtime: BotRuntime, chatId: number, text: string, silent = false): Promise<boolean> {
+  let sent = 0
+  let failed = 0
   for (const part of splitText(text, 15_000)) {
     if (runtime.rich) {
       try {
         await runtime.bot.api.sendRichMessage(chatId, { markdown: part }, { disable_notification: silent })
+        sent += 1
         continue
       } catch (error: unknown) {
         runtime.logger.warn('rich-send-failed', messageOf(error), { chatId, chars: part.length })
@@ -2041,6 +2066,7 @@ async function sendText(runtime: BotRuntime, chatId: number, text: string, silen
       try {
         const html = `<p>${escapeHtml(part).replaceAll('\n', '<br>')}</p>`
         await runtime.bot.api.sendRichMessage(chatId, { html }, { disable_notification: silent })
+        sent += 1
         continue
       } catch (error: unknown) {
         runtime.logger.warn('rich-html-send-failed', messageOf(error), { chatId, chars: part.length })
@@ -2049,14 +2075,19 @@ async function sendText(runtime: BotRuntime, chatId: number, text: string, silen
     for (const plain of splitText(part, 3_800)) {
       try {
         await runtime.bot.api.sendMessage(chatId, plain, { disable_notification: silent })
+        sent += 1
       } catch (error: unknown) {
+        failed += 1
         runtime.logger.error('send-failed', messageOf(error), { chatId, chars: plain.length })
       }
     }
   }
+  // A partial split is a failed delivery: the delivery marker must not advance,
+  // so the next open retries the answer instead of silently losing a chunk.
+  return sent > 0 && failed === 0
 }
 
-function assistantText(event: DshSessionEvent): string {
+function assistantText(event: { readonly data: unknown }): string {
   const data = asRecord(event.data)
   const message = asRecord(data?.['message'])
   const content = message?.['content']
@@ -2068,6 +2099,107 @@ function assistantText(event: DshSessionEvent): string {
     .map(block => block['text'] as string)
     .join('\n\n')
     .trim()
+}
+
+/**
+ * Serialize answer deliveries per chat+Session. The live event path and the
+ * catch-up-on-open path can otherwise race on the same answer (for example
+ * opening a Session exactly when its final message commits) and send it twice.
+ */
+function queueAnswer(
+  runtime: BotRuntime,
+  chatId: number,
+  sessionId: string,
+  task: () => Promise<void>,
+): Promise<void> {
+  const key = `${chatId}:${sessionId}`
+  const previous = runtime.answerQueues.get(key) ?? Promise.resolve()
+  const next = previous.then(task, task)
+  runtime.answerQueues.set(key, next)
+  const cleanup = (): void => {
+    if (runtime.answerQueues.get(key) === next) runtime.answerQueues.delete(key)
+  }
+  void next.then(cleanup, cleanup)
+  return next
+}
+
+interface LastAnswer {
+  readonly seq: number
+  readonly text: string
+}
+
+/**
+ * Read the current Session surface and return its last assistant message.
+ * Uses the same projection/read service as Web; reading history never prompts
+ * the model and adds nothing to the context. A tool-only or empty final step
+ * yields `undefined`, so the caller stays silent.
+ */
+async function readLastAnswer(runtime: BotRuntime, sessionId: string): Promise<LastAnswer | undefined> {
+  const query = runtime.sessionQuery
+  if (query === undefined) {
+    runtime.logger.warn('catchup-unavailable', 'sessionQuery is not available; cannot replay the last answer', { sessionId })
+    return undefined
+  }
+  if (typeof query.readSurface !== 'function') {
+    runtime.logger.warn('catchup-unavailable', 'sessionQuery.readSurface is not available', { sessionId })
+    return undefined
+  }
+  try {
+    const { events } = await query.readSurface(sessionId)
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index]!
+      if (event.type !== 'assistant/message') continue
+      const text = assistantText(event)
+      return text.length === 0 ? undefined : { seq: event.seq, text }
+    }
+    return undefined
+  } catch (error: unknown) {
+    runtime.logger.warn('last-answer-read-failed', messageOf(error), { sessionId })
+    return undefined
+  }
+}
+
+/**
+ * Replay the last assistant answer once when a chat opens a Session.
+ * The delivery marker is the Session event `seq`, not a Telegram message id:
+ * Telegram does not let a bot read chat history, so the only reliable way to
+ * avoid duplicates is to remember which answer was already delivered.
+ */
+async function catchUpLastAnswer(runtime: BotRuntime, chatId: number, sessionId: string): Promise<void> {
+  try {
+    await queueAnswer(runtime, chatId, sessionId, async () => {
+      const last = await readLastAnswer(runtime, sessionId)
+      if (last === undefined) {
+        runtime.logger.info('catchup-skipped', 'no assistant answer to replay', { chatId, sessionId, reason: 'no-answer' })
+        return
+      }
+      const delivered = runtime.store.deliveredSeq(chatId, sessionId)
+      if (delivered !== undefined && last.seq <= delivered) {
+        runtime.logger.info('catchup-skipped', 'last answer already delivered', {
+          chatId,
+          sessionId,
+          seq: last.seq,
+          delivered,
+        })
+        return
+      }
+      const silent = runtime.store.get(String(chatId))?.sound === false
+      const sent = await sendText(runtime, chatId, last.text, silent)
+      if (!sent) {
+        runtime.logger.warn('catchup-failed', 'last answer send failed', { chatId, sessionId, seq: last.seq })
+        return
+      }
+      await runtime.store.setDeliveredSeq(chatId, sessionId, last.seq)
+      runtime.logger.info('catchup-sent', 'last answer replayed', {
+        chatId,
+        sessionId,
+        seq: last.seq,
+        chars: last.text.length,
+      })
+    })
+  } catch (error: unknown) {
+    runtime.logger.error('catchup-failed', messageOf(error), { chatId, sessionId })
+  }
 }
 
 function turnEndText(event: DshSessionEvent, locale: Locale): string {
@@ -2213,7 +2345,15 @@ async function handleSessionEvent(runtime: BotRuntime, session: DshSession, even
       const text = assistantText(event)
       if (text.length === 0) break
       await editProgress(runtime, session.id, t(locale, 'writing'), false)
-      await sendText(runtime, chatId, text, silent)
+      const seq = typeof event.seq === 'number' ? event.seq : undefined
+      await queueAnswer(runtime, chatId, session.id, async () => {
+        if (seq !== undefined) {
+          const delivered = runtime.store.deliveredSeq(chatId, session.id)
+          if (delivered !== undefined && seq <= delivered) return
+        }
+        const sent = await sendText(runtime, chatId, text, silent)
+        if (sent && seq !== undefined) await runtime.store.setDeliveredSeq(chatId, session.id, seq)
+      })
       break
     }
     case 'turn/end': {
@@ -2299,6 +2439,7 @@ async function runBot(
   const account = ctx.get('accountController') as AccountController | undefined
   const tokenMeter = ctx.get('tokenMeter') as TokenMeter | undefined
   const sessionProjections = ctx.get('sessionProjections') as SessionProjections | undefined
+  const sessionQuery = ctx.get('sessionQuery') as SessionQuery | undefined
   const commands = ctx.get('commands') as CommandsService | undefined
   const runtime: BotRuntime = {
     bot,
@@ -2308,6 +2449,7 @@ async function runBot(
     account,
     tokenMeter,
     sessionProjections,
+    sessionQuery,
     commands,
     adminUserId,
     allowedUserIds: [...allowedUserIds],
@@ -2323,6 +2465,7 @@ async function runBot(
     questionQueues: new Map(),
     balanceCache: { at: 0 },
     lowBalanceWarnedAt: new Map(),
+    answerQueues: new Map(),
     rich: config.rich !== false,
     lowBalanceUsd: config.lowBalanceUsd ?? 1,
   }
@@ -2477,8 +2620,11 @@ async function runBot(
     }
     await grammyCtx.answerCallbackQuery({ text: t(locale, 'selected') }).catch(() => undefined)
     logger.info('workspace-selected', 'workspace selected', { chatId, workspaceId: workspace.id })
-    const view = await chooseWorkspace(runtime, chatId, userId, workspace, locale)
-    await editOrReply(grammyCtx, view.text, view.keyboard)
+    const result = await chooseWorkspace(runtime, chatId, userId, workspace, locale)
+    await editOrReply(grammyCtx, result.view.text, result.view.keyboard)
+    if (result.openedSessionId !== undefined) {
+      await catchUpLastAnswer(runtime, chatId, result.openedSessionId)
+    }
   })
 
   bot.callbackQuery(/^s:(.+)$/, async grammyCtx => {
@@ -2518,6 +2664,9 @@ async function runBot(
       workspaceId: workspace.id,
       sessionId: session.sessionId,
     })
+    // A pending prompt is sent by activateSession immediately; replaying the
+    // previous answer first would interleave with the new turn's progress.
+    if (pending === undefined) await catchUpLastAnswer(runtime, chatId, session.sessionId)
   })
 
   bot.callbackQuery('new', async grammyCtx => {

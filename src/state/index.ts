@@ -28,14 +28,43 @@ export const ChatBindingSchema = z.object({
   updatedAt: z.number().int().nonnegative(),
 })
 
-interface KvTable {
-  get(key: string): ChatBinding | undefined
-  put(key: string, value: ChatBinding): Promise<void>
-  entries(): IterableIterator<[string, ChatBinding]>
+/**
+ * Delivery cursor for "the last assistant answer already shown in this chat".
+ *
+ * Only the session event `seq` is stored, never the answer text: the marker is
+ * a few dozen bytes per session and the Telegram message itself stays the
+ * source of the visible text. The table is capped, so opening many sessions
+ * over time does not grow the JSON file without bound.
+ */
+export interface DeliveryRecord {
+  readonly chatId: string
+  readonly sessionId: string
+  readonly seq: number
+  readonly at: number
+}
+
+export const DeliverySchema = z.object({
+  chatId: z.string().min(1),
+  sessionId: z.string().min(1),
+  seq: z.number().int().nonnegative(),
+  at: z.number().int().nonnegative(),
+})
+
+const DELIVERY_LIMIT = 500
+
+function deliveryKey(chatId: string | number, sessionId: string): string {
+  return `${String(chatId)}:${sessionId}`
+}
+
+interface KvTable<T> {
+  get(key: string): T | undefined
+  put(key: string, value: T): Promise<void>
+  delete(key: string): Promise<boolean>
+  entries(): IterableIterator<[string, T]>
 }
 
 interface DomainHandle {
-  table(name: string): KvTable
+  table<T>(name: string): KvTable<T>
   close(): Promise<void>
 }
 
@@ -60,8 +89,10 @@ function messageOf(error: unknown): string {
 
 export class BindingStore {
   private readonly memory = new Map<string, ChatBinding>()
+  private readonly delivery = new Map<string, DeliveryRecord>()
   private domain: DomainHandle | undefined
-  private table: KvTable | undefined
+  private table: KvTable<ChatBinding> | undefined
+  private deliveryTable: KvTable<DeliveryRecord> | undefined
 
   private constructor(private readonly logger: Logger) {}
 
@@ -78,12 +109,21 @@ export class BindingStore {
           name: 'telegram_bridge',
           version: 1,
           invalidRecords: 'backup-and-skip',
-          tables: { chats: { valueSchema: ChatBindingSchema } },
+          tables: {
+            chats: { valueSchema: ChatBindingSchema },
+            delivered: { valueSchema: DeliverySchema },
+          },
         })
         store.domain = domain
-        store.table = domain.table('chats')
+        store.table = domain.table<ChatBinding>('chats')
+        store.deliveryTable = domain.table<DeliveryRecord>('delivered')
         for (const [key, value] of store.table.entries()) store.memory.set(key, value)
-        logger.info('state-ready', 'chat bindings loaded', { count: store.memory.size })
+        for (const [key, value] of store.deliveryTable.entries()) store.delivery.set(key, value)
+        store.pruneDeliveries()
+        logger.info('state-ready', 'chat bindings loaded', {
+          count: store.memory.size,
+          delivered: store.delivery.size,
+        })
         return store
       } catch (error: unknown) {
         lastError = error
@@ -122,10 +162,49 @@ export class BindingStore {
     return undefined
   }
 
+  /** Seq of the last assistant answer already delivered to this chat/session. */
+  deliveredSeq(chatId: number | string, sessionId: string): number | undefined {
+    return this.delivery.get(deliveryKey(chatId, sessionId))?.seq
+  }
+
+  /** Mark one assistant answer as delivered; the record is upserted in place. */
+  async setDeliveredSeq(chatId: number | string, sessionId: string, seq: number): Promise<void> {
+    const key = deliveryKey(chatId, sessionId)
+    const record: DeliveryRecord = {
+      chatId: String(chatId),
+      sessionId,
+      seq,
+      at: Date.now(),
+    }
+    this.delivery.set(key, record)
+    this.pruneDeliveries()
+    if (this.deliveryTable === undefined) return
+    try {
+      await this.deliveryTable.put(key, record)
+    } catch (error: unknown) {
+      this.logger.error('state-write-failed', messageOf(error), { chatId: record.chatId, table: 'delivered' })
+    }
+  }
+
+  private pruneDeliveries(): void {
+    if (this.delivery.size <= DELIVERY_LIMIT) return
+    const oldest = [...this.delivery.entries()]
+      .sort((left, right) => left[1].at - right[1].at)
+      .slice(0, this.delivery.size - DELIVERY_LIMIT)
+    for (const [key] of oldest) {
+      this.delivery.delete(key)
+      if (this.deliveryTable === undefined) continue
+      void this.deliveryTable.delete(key).catch((error: unknown) => {
+        this.logger.warn('state-prune-failed', messageOf(error), { table: 'delivered' })
+      })
+    }
+  }
+
   async close(): Promise<void> {
     const domain = this.domain
     this.domain = undefined
     this.table = undefined
+    this.deliveryTable = undefined
     if (domain !== undefined) await domain.close()
   }
 }

@@ -27,13 +27,34 @@ export declare const ChatBindingSchema: z.ZodObject<{
     sound: z.ZodOptional<z.ZodBoolean>;
     updatedAt: z.ZodNumber;
 }, z.core.$strip>;
-interface KvTable {
-    get(key: string): ChatBinding | undefined;
-    put(key: string, value: ChatBinding): Promise<void>;
-    entries(): IterableIterator<[string, ChatBinding]>;
+/**
+ * Delivery cursor for "the last assistant answer already shown in this chat".
+ *
+ * Only the session event `seq` is stored, never the answer text: the marker is
+ * a few dozen bytes per session and the Telegram message itself stays the
+ * source of the visible text. The table is capped, so opening many sessions
+ * over time does not grow the JSON file without bound.
+ */
+export interface DeliveryRecord {
+    readonly chatId: string;
+    readonly sessionId: string;
+    readonly seq: number;
+    readonly at: number;
+}
+export declare const DeliverySchema: z.ZodObject<{
+    chatId: z.ZodString;
+    sessionId: z.ZodString;
+    seq: z.ZodNumber;
+    at: z.ZodNumber;
+}, z.core.$strip>;
+interface KvTable<T> {
+    get(key: string): T | undefined;
+    put(key: string, value: T): Promise<void>;
+    delete(key: string): Promise<boolean>;
+    entries(): IterableIterator<[string, T]>;
 }
 interface DomainHandle {
-    table(name: string): KvTable;
+    table<T>(name: string): KvTable<T>;
     close(): Promise<void>;
 }
 interface DomainFacility {
@@ -56,14 +77,21 @@ interface Logger {
 export declare class BindingStore {
     private readonly logger;
     private readonly memory;
+    private readonly delivery;
     private domain;
     private table;
+    private deliveryTable;
     private constructor();
     static open(facility: DomainFacility | undefined, logger: Logger): Promise<BindingStore>;
     get(chatId: number | string): ChatBinding | undefined;
     set(binding: ChatBinding): Promise<void>;
     entries(): ChatBinding[];
     sessionChat(sessionId: string): string | undefined;
+    /** Seq of the last assistant answer already delivered to this chat/session. */
+    deliveredSeq(chatId: number | string, sessionId: string): number | undefined;
+    /** Mark one assistant answer as delivered; the record is upserted in place. */
+    setDeliveredSeq(chatId: number | string, sessionId: string, seq: number): Promise<void>;
+    private pruneDeliveries;
     close(): Promise<void>;
 }
 export {};

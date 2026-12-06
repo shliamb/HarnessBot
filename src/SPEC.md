@@ -7,7 +7,7 @@
 ## Входные данные
 
 - `config` (schemastery `Config`): `adminUserId?` (volatile), `allowedUserIds?` (default `[]`), `botTokenRef?` (default `DSH_TELEGRAM_BOT_TOKEN`), `botToken?` (secret), `apiRoot?`, `lowBalanceUsd?` (default 1), `rich?` (default true).
-- `ctx`: профиль `web` с обязательными `workspaceRegistry`, `sessionController`, `credentials`, `commands`; опциональными `accountController` (баланс), `tokenMeter` (fallback процента), `sessionProjections` (актуальный процент контекста), `storageDomain` (привязки), `settings`.
+- `ctx`: профиль `web` с обязательными `workspaceRegistry`, `sessionController`, `credentials`, `commands`; опциональными `accountController` (баланс), `tokenMeter` (fallback процента), `sessionProjections` (актуальный процент контекста), `sessionQuery` (последний ответ при открытии сессии), `storageDomain` (привязки), `settings`.
 - `adminUserId` приходит как `Volatile`-ссылка; при старте и после `settings/document-updated` значение перечитывается.
 - Токен читается из credentials по `botTokenRef` (или `config.botToken` для headless); если токена нет — плагин живёт без polling.
 - `compaction` не инжектится: сжатие идёт через команду `/compact` сервиса `commands`.
@@ -58,6 +58,8 @@
 
 20. Интерактив: `user-questions/request` и `approval/request` слушаются с `prepend: true`, чтобы Web-answerer не забирал запрос активной Telegram-сессии. Забираем только при совпадении `binding.activeSessionId`; иначе `next()` в Web и через 15 с текстовое уведомление в Telegram, если Web не ответил. Для непривязанной сессии уведомление идёт в админ-чат; при отсутствии админа — никуда.
 
+21. Открытие сессии: после карточки «Открыто» бот читает последний `assistant/message` через `sessionQuery.readSurface` и отправляет его, если `seq` больше маркера доставки `(chatId, sessionId)`; live-отправка обновляет тот же маркер. Вопрос пользователя не повторяется, токены не тратятся, при `pendingPrompt` catch-up пропускается.
+
 ## Обработка ошибок
 
 - Нет токена → лог `token-missing`, polling не стартует; после сохранения токена в настройках плагин перезапускается автоматически.
@@ -81,3 +83,4 @@
 - 0.2.6: вопрос/approval активной Telegram-сессии забирает бот; для неактивной — Web и текст через 15 с; без agent/чата — Web без уведомления, если админ не задан.
 - 0.2.7: процент контекста из projection snapshot (`projectedTokens`), без 15-сек кэша; `/start` обновляет баланс и контекст; при сжатии показывается «Ожидайте», кнопки убираются; удалён лишний clear клавиатуры вопроса.
 - 0.2.8: локальный `InlineKeyboard` вместо именованного импорта из grammY. Browser-entry grammY не экспортирует `InlineKeyboard`, и после reload плагина все меню/вопросы падали с `InlineKeyboard is not a constructor`; сборщик клавиатур сериализуется в тот же `inline_keyboard`.
+- 0.2.9: при открытии сессии бот автоматически присылает последний ответ агента (только assistant-текст, без вопроса пользователя), если он ещё не доставлен в этот чат. Источник — `sessionQuery.readSurface` (токенов не тратит), маркер — `seq` события в таблице `delivered` домена `telegram_bridge` (до 500 записей). Длинный текст делится, live-отправка обновляет маркер, отправки сериализуются очередью; кнопки нет.

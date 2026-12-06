@@ -12,13 +12,15 @@
 
 0.2.8: локальный `InlineKeyboard` вместо импорта из grammY; после reload плагина browser-entry grammY не отдаёт `InlineKeyboard`, из-за чего меню/вопросы падали с `InlineKeyboard is not a constructor`. Сборщик строит стандартный `inline_keyboard`.
 
+0.2.9: при открытии сессии бот сам отправляет последний ответ агента, если он ещё не доставлен в этот чат. Источник — `sessionQuery.readSurface` (чтение лога, 0 токенов), маркер — `seq` события в таблице `delivered` домена `telegram_bridge` (до 500 записей). Вопрос пользователя не повторяется, длинный ответ делится, live-отправка обновляет маркер, отправки сериализуются очередью. Кнопки нет.
+
 ## Модули
 
 - [Плагин](src/SPEC.md) — точка входа, конфиг, lifecycle.
 - [Telegram UI](src/telegram/SPEC.md) — polling, меню, progress, i18n.
-- [Bridge](src/bridge/SPEC.md) — пространства/сессии/агент, события, сжатие.
-- [State](src/state/SPEC.md) — привязки чатов в storageDomain.
-- [DSH facade](src/dsh/SPEC.md) — узкий слой над Host-сервисами.
+- [Bridge](src/bridge/SPEC.md) — пространства/сессии/агент, события, сжатие, catch-up последнего ответа.
+- [State](src/state/SPEC.md) — привязки чатов и маркеры доставки в storageDomain.
+- [DSH facade](src/dsh/SPEC.md) — узкий слой над Host-сервисами (`sessionQuery.readSurface`).
 - [Logging](src/logging/SPEC.md) — файловый лог ошибок, ротация, `/logs`.
 - [UX contract](docs/telegram-ux/SPEC.md) — экраны и тексты.
 
@@ -37,6 +39,12 @@
 Пользователь открывает список пространств и выбирает одно.
 
 **Шаги:** `/start` или `/menu` -> «Пространства» (Telegram UI -> [SPEC](src/telegram/SPEC.md)) -> список из `workspaceRegistry` (Bridge -> [SPEC](src/bridge/SPEC.md)) -> привязка чата сохраняется (State -> [SPEC](src/state/SPEC.md)). Если сессий нет — создаётся при первом сообщении.
+
+### Открытие сессии и последний ответ
+
+Пользователь возвращается в сессию, в которой работал в Web, и хочет понять, на чём остановились.
+
+**Шаги:** выбор сессии `s:` или авто-выбор единственной -> `activateSession` (State -> [SPEC](src/state/SPEC.md)) -> карточка «Открыто» (Telegram UI -> [SPEC](src/telegram/SPEC.md)) -> `sessionQuery.readSurface` (DSH facade -> [SPEC](src/dsh/SPEC.md)) -> последний `assistant/message` -> сравнение `seq` с маркером `delivered` (State -> [SPEC](src/state/SPEC.md)) -> если новый, `sendText` частями и обновление маркера; иначе тишина. Вопрос пользователя не повторяется, токены не тратятся. Live-отправка обновляет тот же маркер; `pendingPrompt` пропускает catch-up.
 
 ### Текст в Harness
 
@@ -147,6 +155,8 @@
 
 - [x] **Phase 3.7 — 0.2.7.** Контекст из projection snapshot вместо `tokenMeter.contextPressure`; убран 15-сек кэш; `/start` и меню принудительно обновляют баланс/контекст; при сжатии показывается «Ожидайте» без кнопок; удалён лишний clear клавиатуры вопроса.
 
+- [x] **Phase 3.9 — 0.2.9.** Catch-up последнего ответа при открытии сессии: `sessionQuery.readSurface`, маркер `delivered` (`chatId:sessionId → seq`, до 500), без кнопки и без вопроса пользователя; live-отправка обновляет маркер. Собрано в `lib/` и `dist/`, опубликовано в npm и git, профиль `web` обновлён.
+
 ## Ограничения (Rules)
 
 - Только профиль `web`, только внешний бандл. Исходники DSH не менять.
@@ -182,6 +192,9 @@
 - Рестарт Harness: только через `pnpm dsh web --no-open`, не сырой `node ... bin.ts web` (иначе теряется pnpm-разрешение модулей).
 - Публичный репозиторий: `.gitignore` исключает `node_modules`, логи, env и локальный state; `README.md` — английский, `README.ru.md` — русский, ссылки между версиями; `lib/` и `dist/*.tgz` закоммичены, чтобы установка не требовала пересборки.
 - В репозитории и архиве не должно быть реального токена и Telegram ID; перед публикацией проверять `dist/*.tgz` и текстовые файлы.
+
+- Открытие сессии: показывать только последний ответ агента (не вопрос пользователя); сравнивать `seq` с маркером `delivered`, а не с Telegram `message_id` — история чата боту недоступна. Long text дробить, пустой/tool-only ответ — тишина, `pendingPrompt` пропускает catch-up.
+- Маркер доставки: таблица `delivered` в домене `telegram_bridge`, ключ `chatId:sessionId`, только `seq` и `at`, до 500 записей; live- и catch-up-отправки обновляют его после успешной отправки, очередь `(chatId, sessionId)` защищает от гонки.
 
 - Контекст: `projectedTokens ?? pressureTokens`; `pressureTokens` не видит сжатие. Кэш 15 с сбрасывать после сжатия и по `compaction/end`.
 - Язык: `ru*` → ru, любой другой → en; дефолтный список команд — английский; локаль привязки обновляется на каждом update.

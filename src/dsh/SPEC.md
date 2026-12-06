@@ -2,7 +2,7 @@
 
 ## Суть работы
 
-Узкий фасад над Host-сервисами DSH: workspaceRegistry, sessionController, agents, tokenMeter, sessionProjections, commands, credentials. Только type-only/локальные структурные типы, без runtime-импортов `@deepseek-ai/dsh-*`.
+Узкий фасад над Host-сервисами DSH: workspaceRegistry, sessionController, agents, tokenMeter, sessionProjections, sessionQuery, commands, credentials. Только type-only/локальные структурные типы, без runtime-импортов `@deepseek-ai/dsh-*`.
 
 ## Входные данные
 
@@ -14,6 +14,7 @@
 
 - Типизированные методы: `listWorkspaces`, `listSessions`, `resolveAgent`, `createSession`, `prompt`, `compact` (через `commands.execute('/compact')`), `contextPercent`, `resolveToken`.
 - `sessionProjections.snapshot(session, ['contextPressure'])` — единственный публичный источник `projectedTokens`; `tokenMeter.contextPressure()` возвращает только `pressureTokens`/`contextWindow`.
+- `sessionQuery.readSurface(sessionId)` — текущая поверхность сессии (live-preferred, с persisted fallback), из неё берётся последний `assistant/message` для catch-up при открытии сессии. Чтение не активирует сессию и не тратит токены; сервис опционален.
 - Нормализованные ошибки DSH.
 
 ## Логика (Вариации)

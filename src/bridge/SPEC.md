@@ -20,6 +20,8 @@
 
 - Текст «В Web ожидается ответ/подтверждение: workspace / session» для неактивных запросов, если Web не ответил за 15 с; уведомление не забирает запрос.
 
+- Последний ответ агента при открытии сессии: `sessionQuery.readSurface(sessionId)` → последний `assistant/message` с текстом; сравнение `seq` с маркером доставки `(chatId, sessionId)`; отправка только если ответ новый. Вопрос пользователя не повторяется, токены не тратятся.
+
 ## Логика (Вариации)
 
 1. Привязка: `chatId → activeWorkspaceId/activeSessionId`.
@@ -72,6 +74,8 @@
 - `runCompact` вызывает preset-команду `/compact` через `commands`, потому что корневой `compaction-basic` в web-профиле отключён, а сервис живёт в scope preset.
 
 9. Интерактив: listeners `user-questions/request`/`approval/request` регистрируются с `prepend: true`. Запрос забирает Telegram только при `binding.activeSessionId === sessionId`; иначе `next()` в Web, а через 15 с без ответа — текст в Telegram с workspace/session (непривязанная — в админ-чат). Это не даёт Web-answerer перехватить вопрос активной Telegram-сессии.
+
+10. Catch-up при открытии сессии: `readSurface` отдаёт текущую поверхность (live или persisted), последний `assistant/message` даёт `{ seq, text }`. Маркер `deliveredSeq(chatId, sessionId)` хранится в `telegram_bridge.delivered` и обновляется после успешной отправки (live и catch-up). `seq` — стабильный монотонный ID события, поэтому повторное открытие не дублирует ответ; Telegram не даёт боту читать историю чата, поэтому сравнение с `message_id` невозможно. Отправки сериализуются очередью по `(chatId, sessionId)`.
 
 ## Обработка ошибок
 

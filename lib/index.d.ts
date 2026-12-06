@@ -68,6 +68,7 @@ interface DshSession {
 }
 interface DshSessionEvent {
     readonly type: string;
+    readonly seq?: number;
     readonly data: Record<string, unknown>;
 }
 interface ListenerOptions {

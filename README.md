@@ -6,7 +6,7 @@ Package: [`@shliamb/dsh-telegram-bot`](https://www.npmjs.com/package/@shliamb/ds
 
 Telegram bridge for **DeepSeek Harness**. The plugin runs inside the Harness Host as an external bundle: you talk to the agent from a private Telegram chat, choose a workspace and session, follow long turns with a live progress message, and manage the Host remotely.
 
-> **Status:** 0.2.8, early beta. The bundle targets DeepSeek Harness `0.2.2-alpha.3` and the `web` profile.
+> **Status:** 0.2.9, early beta. The bundle targets DeepSeek Harness `0.2.2-alpha.3` and the `web` profile.
 
 ## Features
 
@@ -19,6 +19,7 @@ Telegram bridge for **DeepSeek Harness**. The plugin runs inside the Harness Hos
 - Questions and approvals follow the active Telegram session: the bot claims them for that session; every other session stays in Web and gets a text notice after 15 seconds.
 - Main menu with account balance, workspace, session, context usage and colored buttons.
 - Context percentage matches the Web meter, including right after compaction, and refreshes every time you open `/start` or `/menu`.
+- Opening a session replays the agent's last answer when it was not delivered to this chat yet. It reads the session log instead of prompting the model, so it costs no tokens, never echoes your own question back, and does not repeat an answer that is already in the chat.
 - Draft sessions are hidden and reused, so pressing **New session** twice does not create duplicates; the current session is marked `✅`.
 - Sound on/off per chat, history compaction via `/compact`, and a confirmed stop.
 - Admin screen with log download and remote Harness restart.
@@ -32,6 +33,7 @@ The main menu in Russian: balance, active workspace and session, context usage, 
 
 ## What's new
 
+- **0.2.9 — last answer on open.** Opening a session sends the agent's last answer once, unless it was already delivered to this chat. The source is the session surface (`readSurface`), so no model call and no tokens are spent; your own question is not replayed. Long answers are split, and a per-chat/per-session delivery marker prevents duplicates.
 - **0.2.8 — reload-safe keyboards.** The bot no longer depends on grammY's `InlineKeyboard` export, which is missing from the browser entry; menus, questions and approvals keep working after a plugin reload.
 - **0.2.7 — fresh context and calm compaction.** The menu reads the projection view (`projectedTokens`), so the percentage is correct immediately after compaction and on every `/start`; pressing **Compact** replaces the confirmation with a waiting message and removes the buttons.
 - **0.2.6 — routing.** Questions and approvals belong to the Session currently open in Telegram. Other Sessions stay in Web, and after 15 seconds the bot sends a text notice with the workspace and Session name.
