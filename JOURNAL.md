@@ -20,3 +20,4 @@
 [2026-12-04 13:11] [src/index.ts] Released 0.2.7: context percent from sessionProjections projection view (projectedTokens), removed 15s cache and forced menu/status refresh; compact shows waiting state without buttons; removed redundant question keyboard clear; npm published and profile updated.
 [2026-12-04 13:31] [src/index.ts] Released 0.2.8: replaced grammY InlineKeyboard import with a local Bot API keyboard builder, fixing 'InlineKeyboard is not a constructor' after plugin reload; verified by a Telegram question with a working Yes button; npm and profile updated.
 [2026-12-06 18:28] [src/telegram] 0.2.9: автоматический catch-up последнего ответа при открытии сессии (sessionQuery + маркер delivered); локальная сборка, npm/git/профиль web не тронуты.
+[2026-12-06 22:51] [src/telegram] 0.2.9 опубликован в npm (`latest`) и GitHub; профиль web переключён с локального tarball на registry 0.2.9, плагин перезагружен, бот polling.
