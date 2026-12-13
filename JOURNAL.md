@@ -21,3 +21,4 @@
 [2026-12-04 13:31] [src/index.ts] Released 0.2.8: replaced grammY InlineKeyboard import with a local Bot API keyboard builder, fixing 'InlineKeyboard is not a constructor' after plugin reload; verified by a Telegram question with a working Yes button; npm and profile updated.
 [2026-12-06 18:28] [src/telegram] 0.2.9: автоматический catch-up последнего ответа при открытии сессии (sessionQuery + маркер delivered); локальная сборка, npm/git/профиль web не тронуты.
 [2026-12-06 22:51] [src/telegram] 0.2.9 опубликован в npm (`latest`) и GitHub; профиль web переключён с локального tarball на registry 0.2.9, плагин перезагружен, бот polling.
+[2026-12-13 22:21] [src/telegram] 0.2.10: баланс снова работает на DSH 0.2.3-alpha.4 через deepseekAccount (+ fallback accountController); опубликовано в npm/git, профиль web обновлён.
