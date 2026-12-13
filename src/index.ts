@@ -858,7 +858,7 @@ async function getBalance(
   }
   try {
     const result = await runtime.account.getBalance({
-      version: '@shliamb/dsh-telegram-bot/0.2.8',
+      version: '@shliamb/dsh-telegram-bot/0.2.10',
       locale,
       timezoneOffsetSeconds: -new Date().getTimezoneOffset() * 60,
     })
@@ -2436,7 +2436,10 @@ async function runBot(
     await store.close()
     return
   }
-  const account = ctx.get('accountController') as AccountController | undefined
+  const account = (ctx.get('deepseekAccount') ?? ctx.get('accountController')) as AccountController | undefined
+  if (account === undefined) {
+    logger.warn('balance-unavailable', 'neither deepseekAccount nor accountController is available')
+  }
   const tokenMeter = ctx.get('tokenMeter') as TokenMeter | undefined
   const sessionProjections = ctx.get('sessionProjections') as SessionProjections | undefined
   const sessionQuery = ctx.get('sessionQuery') as SessionQuery | undefined

@@ -64,7 +64,7 @@
 ### Управление и интерактив (Phase 1.3 / 2)
 
 - `getSessionContextLabel`: `resolveAgent` + `sessionProjections.snapshot(..., ['contextPressure'])`; `projectedTokens ?? pressureTokens`, без кэша; fallback на `tokenMeter.contextPressure` для старых Host.
-- `getBalance`: `accountController.getBalance`, кэш 60 с; формат `$`/`¥`.
+- `getBalance`: `deepseekAccount.getBalance` (DSH 0.2.3+), fallback `accountController.getBalance` (0.2.2), кэш 60 с; формат `$`/`¥`. Если сервиса нет — `—` и лог `balance-unavailable`.
 - `runCompact`: idle-проверка, `commands.execute(agent, '/compact')`, маппинг результата (успех/нет истории/занято/отменено/изменено/резюме/commit/persistence), показ нового процента из projection view.
 - `stopActive`: `agent.cancel({ kind: 'user' })`.
 - `handleApproval`: для сессии, привязанной к чату или отслеживаемой после Telegram-промпта; иначе `next()`; 10 минут; outcome.

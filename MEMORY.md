@@ -14,6 +14,8 @@
 
 0.2.9: при открытии сессии бот сам отправляет последний ответ агента, если он ещё не доставлен в этот чат. Источник — `sessionQuery.readSurface` (чтение лога, 0 токенов), маркер — `seq` события в таблице `delivered` домена `telegram_bridge` (до 500 записей). Вопрос пользователя не повторяется, длинный ответ делится, live-отправка обновляет маркер, отправки сериализуются очередью. Кнопки нет.
 
+0.2.10: DSH 0.2.3-alpha.4 переименовал сервис аккаунта в `deepseekAccount`; баланс снова читается (сначала `deepseekAccount`, fallback `accountController` для 0.2.2). При отсутствии обоих — лог `balance-unavailable`, в меню `—`. Проверено на DSH 0.2.3-alpha.4.
+
 ## Модули
 
 - [Плагин](src/SPEC.md) — точка входа, конфиг, lifecycle.
@@ -104,7 +106,7 @@
 
 Пользователь открывает меню и видит баланс, контекст и цветные кнопки.
 
-**Шаги:** `/start` -> `accountController.getBalance` + `tokenMeter.contextPressure` (Bridge -> [SPEC](src/bridge/SPEC.md)) -> rich-сообщение с H1-балансом (2 знака) и кнопками (Telegram UI -> [SPEC](src/telegram/SPEC.md)). Кнопка звука меняет `ChatBinding.sound` (State -> [SPEC](src/state/SPEC.md)); при выключении ответы и progress идут с `disable_notification`.
+**Шаги:** `/start` -> `deepseekAccount.getBalance` (fallback `accountController` для 0.2.2) + `tokenMeter.contextPressure` (Bridge -> [SPEC](src/bridge/SPEC.md)) -> rich-сообщение с H1-балансом (2 знака) и кнопками (Telegram UI -> [SPEC](src/telegram/SPEC.md)). Кнопка звука меняет `ChatBinding.sound` (State -> [SPEC](src/state/SPEC.md)); при выключении ответы и progress идут с `disable_notification`.
 
 ### Подтверждение инструмента / вопрос агента
 
@@ -156,6 +158,8 @@
 - [x] **Phase 3.7 — 0.2.7.** Контекст из projection snapshot вместо `tokenMeter.contextPressure`; убран 15-сек кэш; `/start` и меню принудительно обновляют баланс/контекст; при сжатии показывается «Ожидайте» без кнопок; удалён лишний clear клавиатуры вопроса.
 
 - [x] **Phase 3.9 — 0.2.9.** Catch-up последнего ответа при открытии сессии: `sessionQuery.readSurface`, маркер `delivered` (`chatId:sessionId → seq`, до 500), без кнопки и без вопроса пользователя; live-отправка обновляет маркер. Собрано в `lib/` и `dist/`, опубликовано в npm и git, профиль `web` обновлён.
+
+- [x] **Phase 3.10 — 0.2.10.** Совместимость с DSH 0.2.3-alpha.4: `deepseekAccount` вместо удалённого `accountController`; fallback для 0.2.2; лог `balance-unavailable`. Проверено на 0.2.3-alpha.4.
 
 ## Ограничения (Rules)
 

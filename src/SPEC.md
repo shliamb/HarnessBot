@@ -7,7 +7,7 @@
 ## Входные данные
 
 - `config` (schemastery `Config`): `adminUserId?` (volatile), `allowedUserIds?` (default `[]`), `botTokenRef?` (default `DSH_TELEGRAM_BOT_TOKEN`), `botToken?` (secret), `apiRoot?`, `lowBalanceUsd?` (default 1), `rich?` (default true).
-- `ctx`: профиль `web` с обязательными `workspaceRegistry`, `sessionController`, `credentials`, `commands`; опциональными `accountController` (баланс), `tokenMeter` (fallback процента), `sessionProjections` (актуальный процент контекста), `sessionQuery` (последний ответ при открытии сессии), `storageDomain` (привязки), `settings`.
+- `ctx`: профиль `web` с обязательными `workspaceRegistry`, `sessionController`, `credentials`, `commands`; опциональными `deepseekAccount` (баланс, DSH 0.2.3+) или `accountController` (fallback для 0.2.2), `tokenMeter` (fallback процента), `sessionProjections` (актуальный процент контекста), `sessionQuery` (последний ответ при открытии сессии), `storageDomain` (привязки), `settings`.
 - `adminUserId` приходит как `Volatile`-ссылка; при старте и после `settings/document-updated` значение перечитывается.
 - Токен читается из credentials по `botTokenRef` (или `config.botToken` для headless); если токена нет — плагин живёт без polling.
 - `compaction` не инжектится: сжатие идёт через команду `/compact` сервиса `commands`.
@@ -47,7 +47,7 @@
 9. `/start` и `/menu` — один rich-экран; текст уходит в `sessionController.prompt` с `requestId`.
 10. Сессии: пустые (`blank`) черновики скрыты из picker; «Новая сессия» переиспользует существующий черновик через `create({ workspaceId, sessionId })`; текущая помечается `✅`.
 11. Сжатие: idle-проверка → `commands.execute(agent, '/compact')`; процент читается из `sessionProjections.snapshot(..., ['contextPressure'])` (`projectedTokens ?? pressureTokens`) и показывается после сжатия. Кэша нет; `/start`, `/menu`, «Домой» и `/status` всегда читают актуальное значение. При нажатии «Сжать» карточка сразу заменяется на «Ожидайте» без кнопок.
-12. Баланс: `accountController.getBalance`, кэш 60 с, два знака после запятой.
+12. Баланс: `deepseekAccount.getBalance` (DSH 0.2.3+), fallback `accountController.getBalance` (0.2.2); кэш 60 с, два знака после запятой. Если нет ни одного сервиса — лог `balance-unavailable`, баланс `—`.
 13. Стоп: подтверждение в rich-меню, затем `agent.cancel({ kind: 'user' })`.
 14. `/admin`: лог документом; перезапуск Harness после подтверждения — фоновый re-exec через `pnpm dsh web --no-open` (не сырой Node, иначе pnpm-разрешение модулей теряется).
 15. Runtime перезапускается по `credentials/reference-updated` (токен) и `settings/document-updated` (ID админа); `start()` перечитывает volatile-конфиг.
@@ -69,7 +69,7 @@
 - Недоступен обязательный сервис → плагин не загружается.
 - `storageDomain`/схема записи недоступны → memory-only, лог `state-open-failed`; HMR-гонка домена ретраится.
 - Rich send/edit failure → rich HTML fallback → plain text; меню → classic inline keyboard.
-- `accountController` отсутствует/ошибка → баланс `—`, лог `balance-failed`.
+- `accountController`/`deepseekAccount` отсутствует/ошибка → баланс `—`, лог `balance-unavailable`/`balance-failed`.
 - `/compact` недоступен (`commands` нет, команда не найдена) → понятный отказ; ошибки команды → локализованный текст.
 - Approval timeout 10 мин → `unavailable`; abort → `cancelled`; текст при открытом approval не ставится в очередь.
 - Question timeout/abort → пустой `selected`; для нескольких вопросов остаток пропускается; `Next`/`Done` с пустым multi-select не отправляется.
@@ -84,3 +84,4 @@
 - 0.2.7: процент контекста из projection snapshot (`projectedTokens`), без 15-сек кэша; `/start` обновляет баланс и контекст; при сжатии показывается «Ожидайте», кнопки убираются; удалён лишний clear клавиатуры вопроса.
 - 0.2.8: локальный `InlineKeyboard` вместо именованного импорта из grammY. Browser-entry grammY не экспортирует `InlineKeyboard`, и после reload плагина все меню/вопросы падали с `InlineKeyboard is not a constructor`; сборщик клавиатур сериализуется в тот же `inline_keyboard`.
 - 0.2.9: при открытии сессии бот автоматически присылает последний ответ агента (только assistant-текст, без вопроса пользователя), если он ещё не доставлен в этот чат. Источник — `sessionQuery.readSurface` (токенов не тратит), маркер — `seq` события в таблице `delivered` домена `telegram_bridge` (до 500 записей). Длинный текст делится, live-отправка обновляет маркер, отправки сериализуются очередью; кнопки нет.
+- 0.2.10: баланс снова работает на DSH 0.2.3-alpha.4, где сервис аккаунта переименован в `deepseekAccount`; плагин читает его первым и падает обратно на `accountController` для 0.2.2. При отсутствии обоих — лог `balance-unavailable`. Проверено на DSH 0.2.3-alpha.4.
