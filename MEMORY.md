@@ -18,6 +18,8 @@
 
 0.3.0: файлы в обе стороны. Входящие document/photo/audio/voice/video/video_note/animation и альбомы из Telegram загружаются в выбранную сессию через `fileUploads` (`uploadImageStream` для JPEG/PNG/WebP/GIF, иначе `uploadStream`; HEIC — как файл), промпт получает части `text` + `file(receiptId)`. Исходящие — событие `deliverables/presented` от инструмента `present`; после `turn/end` бот отправляет файлы через `sendDocument`. Маркер доставки — таблица `deliverables` (`seq`, `pendingSeq`, `pendingFiles`, до 500 записей); catch-up при открытии сессии читает `listEvents`/`readSession` и досылает только непереданные файлы последнего хода. События сессии обрабатываются последовательно, чтобы текст уходил раньше файлов. `present` подтверждён в стандартном пресете и активной Telegram-сессии; `standard` — пресет по умолчанию.
 
+0.3.1: в npm-архив входит только английский `README.md` (русский `README.ru.md` остаётся в GitHub), чтобы npm-страница показывала английскую версию. Код не менялся.
+
 ## Модули
 
 - [Плагин](src/SPEC.md) — точка входа, конфиг, lifecycle.
@@ -212,6 +214,10 @@
 - README-скриншоты: `images/telegram-menu-ru.jpg`; в README используется абсолютный raw GitHub URL, чтобы картинка работала и на GitHub, и в npm-README. Секреты/ID/полный sessionId на скриншотах не допускаются.
 
 - Публикация в npm: токен в `~/.npmrc` обычно невалиден/истёк (`401 Unauthorized`/`404 Not Found` на publish). Не тратить время на ручной ремонт токена: запускать браузерную авторизацию (`npm login --auth-type=web`), пользователь подтверждает вход в браузере, затем публиковать `npm publish --access public`. После успешной публикации переключить профиль `web` с локального архива на registry-версию.
+
+- README: основной — английский `README.md`; в npm-архив входит только он, поэтому страница npm всегда английская. `README.ru.md` остаётся в GitHub-репозитории и в npm-пакет не пакуется.
+
+- Русский README переименован в `README_RU.md`: npm-пакер автоматически включает любые файлы `README.*` в архив, поэтому `README.ru.md` попадал в npm-пакет и становился README-страницей. В npm теперь входит только английский `README.md`; `README_RU.md` остаётся в GitHub.
 
 ## Стиль пользователя (User Style)
 

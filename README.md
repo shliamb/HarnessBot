@@ -1,12 +1,12 @@
 # dsh-telegram-bot
 
-**English** | [Русский](README.ru.md)
+**English** | [Русский](README_RU.md)
 
 Package: [`@shliamb/dsh-telegram-bot`](https://www.npmjs.com/package/@shliamb/dsh-telegram-bot)
 
 Telegram bridge for **DeepSeek Harness**. The plugin runs inside the Harness Host as an external bundle: you talk to the agent from a private Telegram chat, choose a workspace and session, follow long turns with a live progress message, and manage the Host remotely.
 
-> **Status:** 0.3.0, early beta. Verified against DeepSeek Harness `0.2.3-alpha.4` (engines `>=0.2.2-alpha.3 <0.3.0`), `web` profile.
+> **Status:** 0.3.1, early beta. Verified against DeepSeek Harness `0.2.3-alpha.4` (engines `>=0.2.2-alpha.3 <0.3.0`), `web` profile.
 
 ## Features
 
@@ -34,6 +34,7 @@ The main menu in Russian: balance, active workspace and session, context usage, 
 
 ## What's new
 
+- **0.3.1 — English README priority.** The npm package now ships the English `README.md` as its only README, so the npm page shows English. The Russian translation stays in the GitHub repository.
 - **0.3.0 — files in both directions.** Documents, photos, audio, voice notes, video and albums from Telegram are uploaded into the selected session through DSH attachments; images go to the model's image path, everything else is passed as a read-only file. Files the agent declares with `present` (`deliverables/presented`) are sent to Telegram after the turn; a durable per-file marker prevents duplicates and catches up undelivered files from the latest turn.
 - **0.2.10 — balance on Harness 0.2.3.** DSH 0.2.3 renamed the account service to `deepseekAccount`; the bot reads it first and falls back to `accountController` for 0.2.2, so the balance is back in the menu. Verified against DSH `0.2.3-alpha.4`.
 - **0.2.9 — last answer on open.** Opening a session sends the agent's last answer once, unless it was already delivered to this chat. The source is the session surface (`readSurface`), so no model call and no tokens are spent; your own question is not replayed. Long answers are split, and a per-chat/per-session delivery marker prevents duplicates.
@@ -88,13 +89,13 @@ Adding a new bundle requires a Host restart. Chat sessions and bindings survive 
 The repository also contains a ready-to-install archive:
 
 ```text
-dist/shliamb-dsh-telegram-bot-0.3.0.tgz
+dist/shliamb-dsh-telegram-bot-0.3.1.tgz
 ```
 
 If the `dsh` CLI is on your `PATH`, run this from the repository root:
 
 ```bash
-dsh plugin --profile web add ./dist/shliamb-dsh-telegram-bot-0.3.0.tgz
+dsh plugin --profile web add ./dist/shliamb-dsh-telegram-bot-0.3.1.tgz
 dsh web
 ```
 
@@ -102,7 +103,7 @@ If you run Harness from a source checkout, use `pnpm dsh` from that checkout and
 
 ```bash
 cd /path/to/deepseek-harness
-pnpm dsh plugin --profile web add /path/to/HarnessBot/dist/shliamb-dsh-telegram-bot-0.3.0.tgz
+pnpm dsh plugin --profile web add /path/to/HarnessBot/dist/shliamb-dsh-telegram-bot-0.3.1.tgz
 pnpm dsh web
 ```
 
@@ -347,6 +348,7 @@ dist/                 Prebuilt install archive
 - Done in 0.2.9: the agent's last answer is replayed once when a session opens, with a per-chat/per-session delivery marker and no token cost.
 - Done in 0.2.10: balance works on DSH 0.2.3 via `deepseekAccount` (with the `accountController` fallback for 0.2.2).
 - Done in 0.3.0: inbound Telegram files/photos/albums and outbound `present` files with durable dedupe and catch-up; sequential per-session event handling.
+- Done in 0.3.1: the npm tarball contains only the English README, while `README_RU.md` remains in the GitHub repository.
 - Next: `/history`; reply routing; completion notifications for other sessions; plugin catalog listing.
 
 ## License

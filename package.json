@@ -1,6 +1,6 @@
 {
   "name": "@shliamb/dsh-telegram-bot",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Telegram bridge for DeepSeek Harness",
   "keywords": [
     "deepseek-harness",
@@ -44,7 +44,6 @@
     "lib/**/*.d.ts",
     "cordis.patch.yml",
     "README.md",
-    "README.ru.md",
     "LICENSE"
   ],
   "dsh": {
