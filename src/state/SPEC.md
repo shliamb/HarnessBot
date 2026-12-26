@@ -35,6 +35,8 @@
 8. Если storageDomain отсутствует или `open` упал — memory-only, лог `state-unavailable`/`state-open-failed`.
 9. Таблица `delivered` аддитивная: старый файл без неё читается как пустая, версия домена остаётся 1. Текст ответа не хранится — только `seq`, поэтому файл не разрастается от длины сообщений.
 
+10. Доставка файлов агента (`deliverables`): таблица `deliverables` домена `telegram_bridge` хранит `DeliverableRecord { chatId, sessionId, seq, pendingSeq?, pendingFiles?, at }`. `seq` — последнее полностью доставленное событие `deliverables/presented`; `pendingSeq`/`pendingFiles` — частично отправленное событие и номера уже отправленных файлов. `deliverableRecord()` читает прогресс, `setDeliverableProgress()` upsert-ит запись и обрезает таблицу до 500 самых свежих. Таблица аддитивная, версия домена остаётся 1.
+
 ## Обработка ошибок
 
 - `storageDomain` недоступен → memory-only, бот продолжает работать.

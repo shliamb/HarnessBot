@@ -28,6 +28,8 @@
 6. Никаких runtime-импортов DSH; только type-only.
 7. При обновлении DSH перечитать сигнатуры и обновить этот SPEC.
 
+8. Файловые вложения: `ctx.get('fileUploads')` даёт `uploadStream` (любой файл) и `uploadImageStream` (картинка с проверкой типа/лимитов). Оба возвращают `receiptId`, привязанный к сессии; `sessionController.prompt` принимает часть `{ type: 'file', receiptId }`. Для catch-up файлов `sessionQuery.listEvents` даёт лёгкий список событий, а `sessionQuery.readSession` — полный лог с данными `deliverables/presented`; `readSurface` для этого не подходит, потому что файловые события не surface.
+
 ## Обработка ошибок
 
 - Сервис отсутствует → опциональная функция недоступна.

@@ -47,6 +47,35 @@ export declare const DeliverySchema: z.ZodObject<{
     seq: z.ZodNumber;
     at: z.ZodNumber;
 }, z.core.$strip>;
+/**
+ * Delivery progress for files the agent declared with `present`.
+ *
+ * `seq` is the last fully delivered `deliverables/presented` event. While an
+ * event is being sent, `pendingSeq` names it and `pendingFiles` records the
+ * file indexes already sent, so a partial failure retries only the remaining
+ * files instead of duplicating the delivered ones.
+ */
+export interface DeliverableRecord {
+    readonly chatId: string;
+    readonly sessionId: string;
+    readonly seq: number;
+    readonly pendingSeq?: number;
+    readonly pendingFiles?: readonly number[];
+    readonly at: number;
+}
+export declare const DeliverableSchema: z.ZodObject<{
+    chatId: z.ZodString;
+    sessionId: z.ZodString;
+    seq: z.ZodNumber;
+    pendingSeq: z.ZodOptional<z.ZodNumber>;
+    pendingFiles: z.ZodOptional<z.ZodArray<z.ZodNumber>>;
+    at: z.ZodNumber;
+}, z.core.$strip>;
+export interface DeliverableProgress {
+    readonly seq: number;
+    readonly pendingSeq?: number;
+    readonly pendingFiles?: readonly number[];
+}
 interface KvTable<T> {
     get(key: string): T | undefined;
     put(key: string, value: T): Promise<void>;
@@ -78,9 +107,11 @@ export declare class BindingStore {
     private readonly logger;
     private readonly memory;
     private readonly delivery;
+    private readonly deliverables;
     private domain;
     private table;
     private deliveryTable;
+    private deliverablesTable;
     private constructor();
     static open(facility: DomainFacility | undefined, logger: Logger): Promise<BindingStore>;
     get(chatId: number | string): ChatBinding | undefined;
@@ -91,7 +122,12 @@ export declare class BindingStore {
     deliveredSeq(chatId: number | string, sessionId: string): number | undefined;
     /** Mark one assistant answer as delivered; the record is upserted in place. */
     setDeliveredSeq(chatId: number | string, sessionId: string, seq: number): Promise<void>;
+    /** Delivery progress for files presented by the agent in this chat/session. */
+    deliverableRecord(chatId: number | string, sessionId: string): DeliverableRecord | undefined;
+    /** Persist the current presented-file delivery progress. */
+    setDeliverableProgress(chatId: number | string, sessionId: string, progress: DeliverableProgress): Promise<void>;
     private pruneDeliveries;
+    private pruneDeliverables;
     close(): Promise<void>;
 }
 export {};

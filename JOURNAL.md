@@ -22,3 +22,4 @@
 [2026-12-06 18:28] [src/telegram] 0.2.9: автоматический catch-up последнего ответа при открытии сессии (sessionQuery + маркер delivered); локальная сборка, npm/git/профиль web не тронуты.
 [2026-12-06 22:51] [src/telegram] 0.2.9 опубликован в npm (`latest`) и GitHub; профиль web переключён с локального tarball на registry 0.2.9, плагин перезагружен, бот polling.
 [2026-12-13 22:21] [src/telegram] 0.2.10: баланс снова работает на DSH 0.2.3-alpha.4 через deepseekAccount (+ fallback accountController); опубликовано в npm/git, профиль web обновлён.
+[2026-12-27 00:54] [src/files] 0.3.0: inbound Telegram files/photos/albums via fileUploads and outbound present files via deliverables/presented with durable per-file dedupe and catch-up; smoke-tested against fake Telegram/DSH, built and packed.

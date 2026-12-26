@@ -16,6 +16,8 @@
 
 0.2.10: DSH 0.2.3-alpha.4 переименовал сервис аккаунта в `deepseekAccount`; баланс снова читается (сначала `deepseekAccount`, fallback `accountController` для 0.2.2). При отсутствии обоих — лог `balance-unavailable`, в меню `—`. Проверено на DSH 0.2.3-alpha.4.
 
+0.3.0: файлы в обе стороны. Входящие document/photo/audio/voice/video/video_note/animation и альбомы из Telegram загружаются в выбранную сессию через `fileUploads` (`uploadImageStream` для JPEG/PNG/WebP/GIF, иначе `uploadStream`; HEIC — как файл), промпт получает части `text` + `file(receiptId)`. Исходящие — событие `deliverables/presented` от инструмента `present`; после `turn/end` бот отправляет файлы через `sendDocument`. Маркер доставки — таблица `deliverables` (`seq`, `pendingSeq`, `pendingFiles`, до 500 записей); catch-up при открытии сессии читает `listEvents`/`readSession` и досылает только непереданные файлы последнего хода. События сессии обрабатываются последовательно, чтобы текст уходил раньше файлов. `present` подтверждён в стандартном пресете и активной Telegram-сессии; `standard` — пресет по умолчанию.
+
 ## Модули
 
 - [Плагин](src/SPEC.md) — точка входа, конфиг, lifecycle.
@@ -161,6 +163,8 @@
 
 - [x] **Phase 3.10 — 0.2.10.** Совместимость с DSH 0.2.3-alpha.4: `deepseekAccount` вместо удалённого `accountController`; fallback для 0.2.2; лог `balance-unavailable`. Проверено на 0.2.3-alpha.4.
 
+- [x] **Phase 3.11 — 0.3.0.** Файлы в обе стороны: входящие медиа Telegram через `fileUploads` (image/file, альбомы, HEIC как файл, лимит 20 МБ) и исходящие файлы `present` после `turn/end` (лимит 50 МБ, `sendDocument`, подпись). Durable-маркеры `deliverables` с частичной доставкой и catch-up последнего хода; `listEvents`/`readSession` для catch-up. События сессии сериализуются по `sessionId`.
+
 ## Ограничения (Rules)
 
 - Только профиль `web`, только внешний бандл. Исходники DSH не менять.
@@ -182,7 +186,8 @@
 - Приветствие «Harness на связи» — при свежем старте процесса (uptime < 180 с), не при HMR.
 - Подтверждения и вопросы: кнопками в Telegram, таймаут 10 минут; single-select/multi-select/текст/пропуск поддерживаются в Telegram, в Web уходит только непривязанный вопрос.
 - Пока вопрос или approval открыт, текст не уходит в `sessionController.prompt`: он становится `custom`-ответом либо бот просит нажать кнопку.
-- Не делать голосовые/файлы: Telegram сам транскрибирует голос; прокси/публикацию не трогать.
+- Файлы (0.3.0): входящие медиа — через `fileUploads` (JPEG/PNG/WebP/GIF как image, остальное и HEIC — как file; лимит Telegram 20 МБ); исходящие — только по `deliverables/presented` после `turn/end`, `sendDocument`, подпись из description, лимит 50 МБ. Автоскан workspace не делать, Office/OCR/HEIC-конвертацию в боте не делать. Дедупликация по `seq`+индексу файла в таблице `deliverables`; catch-up — по последнему ходу с файлами. События сессии обрабатывать последовательно.
+- Прокси/локальный Bot API Server для больших файлов пока не трогать.
 - Host должен быть включён; один токен на запущенный Host (иначе 409).
 - Язык интерфейса: `ru*` → русский, иначе английский.
 - Логи: `$DSH_HOME/logs/telegram-bot.log`, JSONL, `0600`, 2 МБ × 3; токен редактируется.
@@ -196,17 +201,14 @@
 - Рестарт Harness: только через `pnpm dsh web --no-open`, не сырой `node ... bin.ts web` (иначе теряется pnpm-разрешение модулей).
 - Публичный репозиторий: `.gitignore` исключает `node_modules`, логи, env и локальный state; `README.md` — английский, `README.ru.md` — русский, ссылки между версиями; `lib/` и `dist/*.tgz` закоммичены, чтобы установка не требовала пересборки.
 - В репозитории и архиве не должно быть реального токена и Telegram ID; перед публикацией проверять `dist/*.tgz` и текстовые файлы.
-
 - Открытие сессии: показывать только последний ответ агента (не вопрос пользователя); сравнивать `seq` с маркером `delivered`, а не с Telegram `message_id` — история чата боту недоступна. Long text дробить, пустой/tool-only ответ — тишина, `pendingPrompt` пропускает catch-up.
 - Маркер доставки: таблица `delivered` в домене `telegram_bridge`, ключ `chatId:sessionId`, только `seq` и `at`, до 500 записей; live- и catch-up-отправки обновляют его после успешной отправки, очередь `(chatId, sessionId)` защищает от гонки.
-
+- Deliverables: таблица `deliverables` (`chatId:sessionId`, `seq`, `pendingSeq?`, `pendingFiles?`, `at`, до 500); `deliverables/presented` — log-only событие, читать через `readSession`/`listEvents`, не через `readSurface`.
 - Контекст: `projectedTokens ?? pressureTokens`; `pressureTokens` не видит сжатие. Кэш 15 с сбрасывать после сжатия и по `compaction/end`.
 - Язык: `ru*` → ru, любой другой → en; дефолтный список команд — английский; локаль привязки обновляется на каждом update.
 - Сессии: пустые черновики не показываются в picker и переиспользуются при «Новой сессии»; `✅` — текущая, `🟢` — работает, `⚪` — ожидает.
-
 - Интерактив: listeners `user-questions/request`/`approval/request` — `prepend: true`; забирает только сессия, равная `ChatBinding.activeSessionId`. Остальные — `next()` в Web; через 15 с без ответа текст «В Web ожидается ответ/подтверждение» с workspace/session. Непривязанная сессия уведомляет админ-чат; уведомление не забирает запрос, уважает звук, для approval содержит имя инструмента.
 - Активная в Telegram сессия не показывает вопрос/approval в Web — это осознанный приоритет; Web остаётся основным для всех остальных сессий.
-
 - README-скриншоты: `images/telegram-menu-ru.jpg`; в README используется абсолютный raw GitHub URL, чтобы картинка работала и на GitHub, и в npm-README. Секреты/ID/полный sessionId на скриншотах не допускаются.
 
 ## Стиль пользователя (User Style)

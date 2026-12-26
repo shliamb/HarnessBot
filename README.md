@@ -6,11 +6,12 @@ Package: [`@shliamb/dsh-telegram-bot`](https://www.npmjs.com/package/@shliamb/ds
 
 Telegram bridge for **DeepSeek Harness**. The plugin runs inside the Harness Host as an external bundle: you talk to the agent from a private Telegram chat, choose a workspace and session, follow long turns with a live progress message, and manage the Host remotely.
 
-> **Status:** 0.2.10, early beta. Verified against DeepSeek Harness `0.2.3-alpha.4` (engines `>=0.2.2-alpha.3 <0.3.0`), `web` profile.
+> **Status:** 0.3.0, early beta. Verified against DeepSeek Harness `0.2.3-alpha.4` (engines `>=0.2.2-alpha.3 <0.3.0`), `web` profile.
 
 ## Features
 
 - Text conversation with the agent from Telegram.
+- File conversation in both directions: send documents, photos, audio, voice notes and video into the current session; files the agent declares with `present` arrive back as Telegram documents. Delivery is deduplicated and catches up undelivered files when a session is opened.
 - Workspace and session (branch) picker. A session is created on the first message when the workspace has none.
 - Rich final answers: Markdown with tables, headings, lists and code; falls back to rich HTML and then to plain text.
 - One editable progress message per turn (`💭 thinking`, `🔧 tool`, `✍️ writing`, `✅ done`) instead of a stream of bash output.
@@ -33,6 +34,7 @@ The main menu in Russian: balance, active workspace and session, context usage, 
 
 ## What's new
 
+- **0.3.0 — files in both directions.** Documents, photos, audio, voice notes, video and albums from Telegram are uploaded into the selected session through DSH attachments; images go to the model's image path, everything else is passed as a read-only file. Files the agent declares with `present` (`deliverables/presented`) are sent to Telegram after the turn; a durable per-file marker prevents duplicates and catches up undelivered files from the latest turn.
 - **0.2.10 — balance on Harness 0.2.3.** DSH 0.2.3 renamed the account service to `deepseekAccount`; the bot reads it first and falls back to `accountController` for 0.2.2, so the balance is back in the menu. Verified against DSH `0.2.3-alpha.4`.
 - **0.2.9 — last answer on open.** Opening a session sends the agent's last answer once, unless it was already delivered to this chat. The source is the session surface (`readSurface`), so no model call and no tokens are spent; your own question is not replayed. Long answers are split, and a per-chat/per-session delivery marker prevents duplicates.
 - **0.2.8 — reload-safe keyboards.** The bot no longer depends on grammY's `InlineKeyboard` export, which is missing from the browser entry; menus, questions and approvals keep working after a plugin reload.
@@ -86,13 +88,13 @@ Adding a new bundle requires a Host restart. Chat sessions and bindings survive 
 The repository also contains a ready-to-install archive:
 
 ```text
-dist/shliamb-dsh-telegram-bot-0.2.10.tgz
+dist/shliamb-dsh-telegram-bot-0.3.0.tgz
 ```
 
 If the `dsh` CLI is on your `PATH`, run this from the repository root:
 
 ```bash
-dsh plugin --profile web add ./dist/shliamb-dsh-telegram-bot-0.2.10.tgz
+dsh plugin --profile web add ./dist/shliamb-dsh-telegram-bot-0.3.0.tgz
 dsh web
 ```
 
@@ -100,7 +102,7 @@ If you run Harness from a source checkout, use `pnpm dsh` from that checkout and
 
 ```bash
 cd /path/to/deepseek-harness
-pnpm dsh plugin --profile web add /path/to/HarnessBot/dist/shliamb-dsh-telegram-bot-0.2.10.tgz
+pnpm dsh plugin --profile web add /path/to/HarnessBot/dist/shliamb-dsh-telegram-bot-0.3.0.tgz
 pnpm dsh web
 ```
 
@@ -331,7 +333,7 @@ dist/                 Prebuilt install archive
 - No `/history` command and no reply-to-message routing.
 - No completion notifications for turns in other sessions or workspaces.
 - Web settings expose only the token and the admin ID; `lowBalanceUsd`, `rich` and `apiRoot` are configured through `cordis.patch.yml`.
-- No voice or file handling: Telegram transcribes voice messages itself.
+- File handling follows the standard Telegram Bot API limits: up to 20 MB downloaded from Telegram and 50 MB sent by the bot. HEIC and other unsupported image formats are accepted as ordinary files without conversion; a local Bot API Server for larger files is not supported yet.
 - No proxy configuration.
 - Questions and approvals for the active Telegram session appear only in Telegram; other sessions stay in Web with a delayed text notice. Telegram supports single-select, multi-select, custom text and skip.
 - Progress tracking is in memory, so a Host restart in the middle of a turn can leave a stale progress message.
@@ -344,6 +346,7 @@ dist/                 Prebuilt install archive
 - Done in 0.2.8: local inline-keyboard builder, so plugin reloads no longer break menus, questions and approvals.
 - Done in 0.2.9: the agent's last answer is replayed once when a session opens, with a per-chat/per-session delivery marker and no token cost.
 - Done in 0.2.10: balance works on DSH 0.2.3 via `deepseekAccount` (with the `accountController` fallback for 0.2.2).
+- Done in 0.3.0: inbound Telegram files/photos/albums and outbound `present` files with durable dedupe and catch-up; sequential per-session event handling.
 - Next: `/history`; reply routing; completion notifications for other sessions; plugin catalog listing.
 
 ## License

@@ -9,6 +9,8 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { openSync } from 'node:fs'
+import { readFile, stat } from 'node:fs/promises'
+import { basename } from 'node:path'
 import { Bot, InputFile, type Context } from 'grammy'
 import z from '@deepseek-ai/schemastery'
 import { createPluginLogger, type PluginLogger } from './logging/index.js'
@@ -85,10 +87,34 @@ interface SessionController {
       requestId: string
       sessionId: string
       mode: 'queue' | 'steer'
-      content: Array<{ type: 'text'; text: string }>
+      content: PromptContentPart[]
     },
     signal: AbortSignal,
   ): Promise<{ accepted: true }>
+}
+
+type PromptContentPart =
+  | { readonly type: 'text'; readonly text: string }
+  | { readonly type: 'file'; readonly receiptId: string }
+
+/**
+ * Host upload service for Telegram files. Receipts are scoped to one Session,
+ * so a file is uploaded only after the target Session is chosen.
+ */
+interface FileUploads {
+  uploadStream(request: {
+    readonly sessionId: string
+    readonly data: AsyncIterable<Uint8Array>
+    readonly signal?: AbortSignal
+    readonly name?: string
+  }): Promise<{ readonly receiptId: string }>
+  uploadImageStream(request: {
+    readonly sessionId: string
+    readonly data: AsyncIterable<Uint8Array>
+    readonly mediaType: string
+    readonly signal?: AbortSignal
+    readonly name?: string
+  }): Promise<{ readonly receiptId: string }>
 }
 
 interface ContextPressure {
@@ -129,6 +155,15 @@ interface SurfaceEvent {
 
 interface SessionQuery {
   readSurface(sessionId: string): Promise<{ events: SurfaceEvent[] }>
+  listEvents?(sessionId: string): Promise<Array<{ readonly type: string; readonly seq: number }>>
+  readSession?(sessionId: string): Promise<{ events: LogEvent[] }>
+}
+
+interface LogEvent {
+  readonly type: string
+  readonly seq: number
+  readonly time?: number
+  readonly data: Record<string, unknown>
 }
 
 interface CommandExecution {
@@ -294,9 +329,18 @@ interface ProgressState {
   timer?: ReturnType<typeof setTimeout>
 }
 
+interface PendingFile {
+  readonly fileId: string
+  readonly name: string
+  readonly kind: 'file' | 'image'
+  readonly mediaType?: string
+  readonly size?: number
+}
+
 interface PendingPrompt {
   readonly text: string
   readonly messageId: number
+  readonly files?: readonly PendingFile[]
 }
 
 interface MenuState {
@@ -348,6 +392,8 @@ interface BotRuntime {
   readonly sessionProjections: SessionProjections | undefined
   readonly sessionQuery: SessionQuery | undefined
   readonly commands: CommandsService | undefined
+  readonly fileUploads: FileUploads | undefined
+  readonly apiRoot: string
   readonly adminUserId: number | undefined
   readonly allowedUserIds: readonly number[]
   readonly logger: PluginLogger
@@ -363,6 +409,8 @@ interface BotRuntime {
   readonly balanceCache: BalanceCache
   readonly lowBalanceWarnedAt: Map<number, number>
   readonly answerQueues: Map<string, Promise<void>>
+  readonly eventQueues: Map<string, Promise<void>>
+  readonly pendingDeliverables: Set<string>
   readonly rich: boolean
   readonly lowBalanceUsd: number
 }
@@ -407,7 +455,7 @@ const STRINGS = {
     newSessionTitle: 'Новая сессия',
     session: 'Сессия',
     opened: 'Открыто',
-    pendingText: 'Выбери сессию — текст отправится после выбора.',
+    pendingText: 'Выбери сессию — сообщение отправится после выбора.',
     createFailed: 'Не удалось создать сессию.',
     sessionNotFound: 'Сессия не найдена',
     menu: 'Меню',
@@ -483,6 +531,13 @@ const STRINGS = {
     restartDone: 'Harness перезапускается. Бот вернётся через несколько секунд.',
     accessDenied: 'Нет доступа.',
     logsFailed: 'Не удалось отправить лог.',
+    filesUnavailable: 'Приём файлов недоступен: сервис вложений не найден.',
+    fileReceiveFailed: 'Не удалось получить файл из Telegram.',
+    fileUploadFailed: 'Не удалось передать файл в Harness.',
+    fileTooLarge: 'Telegram не отдаёт файлы больше 20 МБ.',
+    fileSendFailed: 'Не удалось отправить файл.',
+    fileTooBigToSend: 'Файл больше лимита Telegram (50 МБ).',
+    fileMissing: 'Файл не найден или недоступен.',
     onlineTitle: 'Harness на связи',
     onlineText: 'Бот запущен и готов к работе.',
     openMenu: 'Меню',
@@ -526,7 +581,7 @@ const STRINGS = {
     newSessionTitle: 'New session',
     session: 'Session',
     opened: 'Opened',
-    pendingText: 'Choose a session — the text will be sent after selection.',
+    pendingText: 'Choose a session — the message will be sent after selection.',
     createFailed: 'Could not create a session.',
     sessionNotFound: 'Session not found',
     menu: 'Menu',
@@ -602,6 +657,13 @@ const STRINGS = {
     restartDone: 'Harness is restarting. The bot will be back in a few seconds.',
     accessDenied: 'Access denied.',
     logsFailed: 'Could not send the log.',
+    filesUnavailable: 'File intake is unavailable: the attachment service was not found.',
+    fileReceiveFailed: 'Could not download the file from Telegram.',
+    fileUploadFailed: 'Could not pass the file to Harness.',
+    fileTooLarge: 'Telegram does not provide files over 20 MB.',
+    fileSendFailed: 'Could not send the file.',
+    fileTooBigToSend: 'The file exceeds Telegram’s 50 MB limit.',
+    fileMissing: 'The file was not found or is not accessible.',
     onlineTitle: 'Harness is online',
     onlineText: 'The bot is running and ready.',
     openMenu: 'Menu',
@@ -675,6 +737,33 @@ function splitText(text: string, max: number): string[] {
   }
   if (rest.length > 0) parts.push(rest)
   return parts
+}
+
+const TELEGRAM_DOWNLOAD_LIMIT = 20 * 1024 * 1024
+const TELEGRAM_UPLOAD_LIMIT = 50 * 1024 * 1024
+const IMAGE_EXTENSIONS: Record<string, string> = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif',
+}
+
+function safeFileName(value: string | undefined, fallback: string): string {
+  const base = basename(value ?? '').split(/[\\/]/).pop() ?? ''
+  const cleaned = base.replace(/[\u0000-\u001f<>:"/\\|?*]/g, '_').trim()
+  return cleaned.length === 0 ? fallback : truncate(cleaned, 180)
+}
+
+function imageMediaTypeOf(name: string | undefined, mimeType: string | undefined): string | undefined {
+  const mime = mimeType?.toLowerCase()
+  if (mime !== undefined && Object.values(IMAGE_EXTENSIONS).includes(mime)) return mime
+  const extension = (name ?? '').split('.').pop()?.toLowerCase()
+  return extension === undefined ? undefined : IMAGE_EXTENSIONS[extension]
+}
+
+async function* singleChunk(data: Uint8Array): AsyncIterable<Uint8Array> {
+  yield data
 }
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -858,7 +947,7 @@ async function getBalance(
   }
   try {
     const result = await runtime.account.getBalance({
-      version: '@shliamb/dsh-telegram-bot/0.2.10',
+      version: '@shliamb/dsh-telegram-bot/0.3.0',
       locale,
       timezoneOffsetSeconds: -new Date().getTimezoneOffset() * 60,
     })
@@ -1873,6 +1962,91 @@ function buildOpenedView(
   }
 }
 
+async function downloadTelegramFile(
+  runtime: BotRuntime,
+  fileId: string,
+  signal: AbortSignal,
+): Promise<Uint8Array> {
+  // grammY's bundled AbortSignal type differs from the Node global one, so
+  // getFile runs without a signal and the download below owns the timeout.
+  const file = await runtime.bot.api.getFile(fileId)
+  if (file.file_path === undefined || file.file_path.length === 0) {
+    throw new Error('Telegram returned no file path')
+  }
+  const url = `${runtime.apiRoot}/file/bot${runtime.bot.api.token}/${file.file_path}`
+  const response = await fetch(url, { signal })
+  if (!response.ok) throw new Error(`Telegram file download failed: HTTP ${response.status}`)
+  return new Uint8Array(await response.arrayBuffer())
+}
+
+/**
+ * Turn Telegram media into Host prompt parts. Files go through the Session's
+ * upload receipts, so the Host owns storage, limits, and the read-only path
+ * the agent receives. Images that the Host cannot accept fall back to files.
+ */
+async function preparePromptContent(
+  runtime: BotRuntime,
+  sessionId: string,
+  prompt: PendingPrompt,
+  locale: Locale,
+): Promise<PromptContentPart[]> {
+  const content: PromptContentPart[] = []
+  if (prompt.text.trim().length > 0) content.push({ type: 'text', text: prompt.text })
+  const files = prompt.files ?? []
+  if (files.length === 0) return content
+  const uploads = runtime.fileUploads
+  if (uploads === undefined) throw new Error(t(locale, 'filesUnavailable'))
+  for (const file of files) {
+    if (file.size !== undefined && file.size > TELEGRAM_DOWNLOAD_LIMIT) {
+      runtime.logger.warn('file-too-large', 'Telegram file exceeds the download limit', {
+        sessionId,
+        name: file.name,
+        bytes: file.size,
+      })
+      throw new Error(t(locale, 'fileTooLarge'))
+    }
+    let data: Uint8Array
+    try {
+      data = await downloadTelegramFile(runtime, file.fileId, AbortSignal.timeout(60_000))
+    } catch (error: unknown) {
+      runtime.logger.error('file-download-failed', messageOf(error), { sessionId, name: file.name })
+      throw new Error(t(locale, 'fileReceiveFailed'))
+    }
+    let receiptId: string | undefined
+    try {
+      if (file.kind === 'image' && file.mediaType !== undefined) {
+        try {
+          const uploaded = await uploads.uploadImageStream({
+            sessionId,
+            data: singleChunk(data),
+            mediaType: file.mediaType,
+            name: file.name,
+            signal: AbortSignal.timeout(60_000),
+          })
+          receiptId = uploaded.receiptId
+        } catch (error: unknown) {
+          // HEIC and other unsupported images are still delivered as files.
+          runtime.logger.warn('image-upload-failed', messageOf(error), { sessionId, name: file.name })
+        }
+      }
+      if (receiptId === undefined) {
+        const uploaded = await uploads.uploadStream({
+          sessionId,
+          data: singleChunk(data),
+          name: file.name,
+          signal: AbortSignal.timeout(60_000),
+        })
+        receiptId = uploaded.receiptId
+      }
+    } catch (error: unknown) {
+      runtime.logger.error('file-upload-failed', messageOf(error), { sessionId, name: file.name })
+      throw new Error(t(locale, 'fileUploadFailed'))
+    }
+    content.push({ type: 'file', receiptId })
+  }
+  return content
+}
+
 async function submitPrompt(
   runtime: BotRuntime,
   chatId: number,
@@ -1885,14 +2059,16 @@ async function submitPrompt(
   await ensureProgress(runtime, chatId, sessionId, t(locale, 'thinking'))
   const requestId = `telegram:${chatId}:${prompt.messageId}`
   try {
+    const content = await preparePromptContent(runtime, sessionId, prompt, locale)
     await runtime.sessions.prompt(
-      { requestId, sessionId, mode: 'queue', content: [{ type: 'text', text: prompt.text }] },
+      { requestId, sessionId, mode: 'queue', content },
       AbortSignal.timeout(20_000),
     )
     runtime.logger.info('prompt-accepted', 'prompt accepted', {
       chatId,
       sessionId,
       textLength: prompt.text.length,
+      files: prompt.files?.length ?? 0,
     })
   } catch (error: unknown) {
     runtime.logger.error('prompt-failed', messageOf(error), {
@@ -1988,6 +2164,87 @@ async function createSessionForWorkspace(
     locale,
     prompt,
   )
+}
+
+async function sendViewText(
+  runtime: BotRuntime,
+  chatId: number,
+  text: string,
+  keyboard: InlineKeyboard,
+): Promise<void> {
+  try {
+    await runtime.bot.api.sendMessage(chatId, text, { reply_markup: keyboard })
+  } catch (error: unknown) {
+    runtime.logger.error('send-failed', messageOf(error), { chatId })
+  }
+}
+
+async function sendWorkspacePicker(runtime: BotRuntime, chatId: number, locale: Locale): Promise<void> {
+  const view = buildWorkspaceView(runtime.workspaces.list(), runtime.store.get(chatId), locale)
+  await sendViewText(runtime, chatId, view.text, view.keyboard)
+}
+
+/**
+ * Route one incoming text/file prompt to the active Session, an auto-selected
+ * Session, or the Session picker. Files stay as Telegram file references until
+ * a Session is chosen, because Host upload receipts are Session-scoped.
+ */
+async function routePrompt(
+  runtime: BotRuntime,
+  chatId: number,
+  userId: number,
+  locale: Locale,
+  prompt: PendingPrompt,
+): Promise<void> {
+  const binding = runtime.store.get(chatId)
+  const workspace = binding?.activeWorkspaceId === undefined ? undefined : runtime.workspaces.get(binding.activeWorkspaceId)
+  if (workspace === undefined) {
+    await sendWorkspacePicker(runtime, chatId, locale)
+    return
+  }
+  const archived = new Set(runtime.workspaces.archivedSessionIds)
+  if (
+    binding?.activeSessionId !== undefined
+    && workspace.sessionIds.includes(binding.activeSessionId)
+    && !archived.has(binding.activeSessionId)
+  ) {
+    await submitPrompt(runtime, chatId, binding.activeSessionId, prompt, locale)
+    return
+  }
+  const sessionsForWorkspace = await listSessions(runtime, workspace)
+  const visibleForWorkspace = visibleSessions(sessionsForWorkspace)
+  if (visibleForWorkspace.length === 0) {
+    try {
+      const view = await createSessionForWorkspace(runtime, chatId, userId, workspace, locale, prompt)
+      await sendViewText(runtime, chatId, view.text, view.keyboard)
+      runtime.logger.info('session-created', 'created a Session for the workspace', {
+        chatId,
+        workspaceId: workspace.id,
+      })
+    } catch (error: unknown) {
+      runtime.logger.error('session-create-failed', messageOf(error), { chatId, workspaceId: workspace.id })
+      await runtime.bot.api.sendMessage(chatId, `⚠️ ${t(locale, 'createFailed')} ${errorText(locale, error)}`).catch(() => undefined)
+    }
+    return
+  }
+  if (visibleForWorkspace.length === 1) {
+    const only = visibleForWorkspace[0]!
+    const view = await activateSession(
+      runtime,
+      chatId,
+      userId,
+      workspace,
+      only.sessionId,
+      sessionTitle(only, locale),
+      locale,
+      prompt,
+    )
+    await sendViewText(runtime, chatId, view.text, view.keyboard)
+    return
+  }
+  runtime.pendingPrompt.set(chatId, prompt)
+  const view = buildSessionsView(workspace, sessionsForWorkspace, locale, binding?.activeSessionId)
+  await sendViewText(runtime, chatId, `${view.text}\n\n${t(locale, 'pendingText')}`, view.keyboard)
 }
 
 async function editOrReply(grammyCtx: Context, text: string, keyboard: InlineKeyboard): Promise<void> {
@@ -2202,6 +2459,232 @@ async function catchUpLastAnswer(runtime: BotRuntime, chatId: number, sessionId:
   }
 }
 
+interface PresentedFile {
+  readonly path: string
+  readonly description?: string
+}
+
+interface PresentedEvent {
+  readonly seq: number
+  readonly turn: number | undefined
+  readonly files: readonly PresentedFile[]
+}
+
+function presentedEventOf(event: { readonly seq: number; readonly data: Record<string, unknown> }): PresentedEvent {
+  const data = asRecord(event.data)
+  const rawFiles = data?.['files']
+  const files: PresentedFile[] = []
+  if (Array.isArray(rawFiles)) {
+    for (const raw of rawFiles) {
+      const record = asRecord(raw)
+      const path = record?.['path']
+      if (typeof path !== 'string' || path.length === 0) continue
+      const description = record?.['description']
+      files.push({
+        path,
+        ...(typeof description === 'string' && description.length > 0 ? { description } : {}),
+      })
+    }
+  }
+  return {
+    seq: event.seq,
+    turn: typeof data?.['turn'] === 'number' ? data['turn'] : undefined,
+    files,
+  }
+}
+
+/**
+ * Read presented-file events that are still pending for this chat. Catch-up
+ * mirrors the text path: only the newest turn with deliverables is replayed,
+ * while a partially delivered event is resumed from its own turn.
+ */
+async function readPresentedEvents(
+  runtime: BotRuntime,
+  sessionId: string,
+  deliveredSeq: number,
+  pendingSeq: number | undefined,
+): Promise<PresentedEvent[]> {
+  const query = runtime.sessionQuery
+  if (query === undefined || typeof query.readSession !== 'function') {
+    runtime.logger.warn('deliverables-unavailable', 'sessionQuery.readSession is not available', { sessionId })
+    return []
+  }
+  let candidateSeqs: Set<number> | undefined
+  if (typeof query.listEvents === 'function') {
+    try {
+      const records = await query.listEvents(sessionId)
+      const seqs = records
+        .filter(record => record.type === 'deliverables/presented' && record.seq > deliveredSeq)
+        .map(record => record.seq)
+      if (seqs.length === 0) return []
+      candidateSeqs = new Set(seqs)
+    } catch (error: unknown) {
+      runtime.logger.warn('deliverables-list-failed', messageOf(error), { sessionId })
+    }
+  }
+  const snapshot = await query.readSession(sessionId)
+  const events: PresentedEvent[] = []
+  for (const event of snapshot.events) {
+    if (event.type !== 'deliverables/presented' || event.seq <= deliveredSeq) continue
+    if (candidateSeqs !== undefined && !candidateSeqs.has(event.seq)) continue
+    events.push(presentedEventOf(event))
+  }
+  events.sort((left, right) => left.seq - right.seq)
+  if (events.length === 0) return events
+  if (pendingSeq !== undefined) {
+    const pendingTurn = events.find(event => event.seq === pendingSeq)?.turn
+    if (pendingTurn !== undefined) return events.filter(event => event.turn === pendingTurn)
+  }
+  const newestTurn = Math.max(...events.map(event => event.turn ?? -1))
+  return newestTurn < 0 ? events : events.filter(event => (event.turn ?? -1) === newestTurn)
+}
+
+async function sendPresentedFile(
+  runtime: BotRuntime,
+  chatId: number,
+  locale: Locale,
+  silent: boolean,
+  file: PresentedFile,
+): Promise<boolean> {
+  const name = safeFileName(file.path, 'file')
+  try {
+    const info = await stat(file.path)
+    if (!info.isFile()) {
+      runtime.logger.warn('deliverable-missing', 'presented path is not a regular file', { chatId, name })
+      await sendPlain(runtime, chatId, `${t(locale, 'fileMissing')} ${name}`, silent)
+      return true
+    }
+    if (info.size > TELEGRAM_UPLOAD_LIMIT) {
+      runtime.logger.warn('deliverable-too-large', 'presented file exceeds the Telegram send limit', {
+        chatId,
+        name,
+        bytes: info.size,
+      })
+      await sendPlain(runtime, chatId, `${t(locale, 'fileTooBigToSend')} ${name}`, silent)
+      return true
+    }
+    const data = await readFile(file.path)
+    const caption = file.description === undefined ? undefined : truncate(file.description, 1_024)
+    await runtime.bot.api.sendDocument(chatId, new InputFile(data, name), {
+      ...(caption === undefined ? {} : { caption }),
+      ...(silent ? { disable_notification: true } : {}),
+    })
+    runtime.logger.info('deliverable-sent', 'presented file sent to Telegram', {
+      chatId,
+      name,
+      bytes: info.size,
+    })
+    return true
+  } catch (error: unknown) {
+    const code = codeOf(error)
+    if (code === 'ENOENT' || code === 'EACCES' || code === 'EISDIR') {
+      runtime.logger.warn('deliverable-missing', messageOf(error), { chatId, name })
+      await sendPlain(runtime, chatId, `${t(locale, 'fileMissing')} ${name}`, silent)
+      return true
+    }
+    const telegram = telegramErrorOf(error)
+    if (telegram.error_code === 400 || telegram.error_code === 413) {
+      runtime.logger.error('deliverable-rejected', messageOf(error), {
+        chatId,
+        name,
+        ...(telegram.error_code === undefined ? {} : { telegramCode: telegram.error_code }),
+      })
+      await sendPlain(runtime, chatId, `${t(locale, 'fileSendFailed')} ${name}`, silent)
+      return true
+    }
+    runtime.logger.error('deliverable-send-failed', messageOf(error), {
+      chatId,
+      name,
+      ...(telegram.error_code === undefined ? {} : { telegramCode: telegram.error_code }),
+    })
+    return false
+  }
+}
+
+async function deliverPresentedForSession(
+  runtime: BotRuntime,
+  chatId: number,
+  sessionId: string,
+): Promise<void> {
+  const existing = runtime.store.deliverableRecord(chatId, sessionId)
+  const state = existing ?? { chatId: String(chatId), sessionId, seq: 0, at: 0 }
+  const events = await readPresentedEvents(runtime, sessionId, state.seq, state.pendingSeq)
+  if (events.length === 0) return
+  const binding = runtime.store.get(String(chatId))
+  const locale = binding?.locale ?? 'ru'
+  const silent = binding?.sound === false
+  let seq = state.seq
+  let pendingSeq = state.pendingSeq
+  let pendingFiles = new Set(state.pendingFiles ?? [])
+  for (const event of events) {
+    if (event.seq <= seq) continue
+    if (pendingSeq !== event.seq) {
+      pendingSeq = event.seq
+      pendingFiles = new Set()
+      // Record the event before the first upload so a failed first file is
+      // retried on the next turn/end or catch-up instead of being forgotten.
+      await runtime.store.setDeliverableProgress(chatId, sessionId, {
+        seq,
+        pendingSeq: event.seq,
+        pendingFiles: [],
+      })
+    }
+    let failed = false
+    for (let index = 0; index < event.files.length; index += 1) {
+      if (pendingFiles.has(index)) continue
+      const sent = await sendPresentedFile(runtime, chatId, locale, silent, event.files[index]!)
+      if (!sent) {
+        failed = true
+        break
+      }
+      pendingFiles.add(index)
+      await runtime.store.setDeliverableProgress(chatId, sessionId, {
+        seq,
+        pendingSeq: event.seq,
+        pendingFiles: [...pendingFiles],
+      })
+    }
+    if (failed) {
+      runtime.logger.warn('deliverables-incomplete', 'some presented files could not be sent; they will retry', {
+        chatId,
+        sessionId,
+        seq: event.seq,
+        sent: pendingFiles.size,
+        total: event.files.length,
+      })
+      return
+    }
+    seq = event.seq
+    pendingSeq = undefined
+    pendingFiles = new Set()
+    await runtime.store.setDeliverableProgress(chatId, sessionId, { seq })
+    runtime.logger.info('deliverables-delivered', 'presented files delivered', {
+      chatId,
+      sessionId,
+      seq: event.seq,
+      files: event.files.length,
+    })
+  }
+}
+
+/**
+ * Serialize presented-file delivery with answer text on the same chat/session
+ * queue, and never let a failed file delivery break the turn lifecycle.
+ */
+function queueDeliverables(runtime: BotRuntime, chatId: number, sessionId: string): Promise<void> {
+  return queueAnswer(runtime, chatId, sessionId, async () => {
+    try {
+      await deliverPresentedForSession(runtime, chatId, sessionId)
+    } catch (error: unknown) {
+      runtime.logger.error('deliverables-failed', messageOf(error), { chatId, sessionId })
+    }
+  })
+}
+
+async function catchUpDeliverables(runtime: BotRuntime, chatId: number, sessionId: string): Promise<void> {
+  await queueDeliverables(runtime, chatId, sessionId)
+}
+
 function turnEndText(event: DshSessionEvent, locale: Locale): string {
   const data = asRecord(event.data)
   const reason = asRecord(data?.['reason'])
@@ -2356,9 +2839,26 @@ async function handleSessionEvent(runtime: BotRuntime, session: DshSession, even
       })
       break
     }
+    case 'deliverables/presented': {
+      const data = asRecord(event.data)
+      const files = Array.isArray(data?.['files']) ? data['files'] : []
+      runtime.pendingDeliverables.add(session.id)
+      runtime.logger.info('deliverables-declared', 'agent presented files for the user', {
+        chatId,
+        sessionId: session.id,
+        seq: event.seq,
+        files: files.length,
+      })
+      break
+    }
     case 'turn/end': {
       await editProgress(runtime, session.id, turnEndText(event, locale), true)
       clearProgress(runtime, session.id)
+      const declared = runtime.pendingDeliverables.delete(session.id)
+      const pendingRecord = runtime.store.deliverableRecord(chatId, session.id)
+      if (declared || pendingRecord?.pendingSeq !== undefined) {
+        await queueDeliverables(runtime, chatId, session.id)
+      }
       runtime.sessionChats.delete(session.id)
       void maybeWarnLowBalance(runtime, chatId, locale, silent)
       break
@@ -2444,6 +2944,10 @@ async function runBot(
   const sessionProjections = ctx.get('sessionProjections') as SessionProjections | undefined
   const sessionQuery = ctx.get('sessionQuery') as SessionQuery | undefined
   const commands = ctx.get('commands') as CommandsService | undefined
+  const fileUploads = ctx.get('fileUploads') as FileUploads | undefined
+  if (fileUploads === undefined) {
+    logger.warn('attachments-unavailable', 'fileUploads is unavailable; Telegram files cannot be accepted')
+  }
   const runtime: BotRuntime = {
     bot,
     store,
@@ -2454,6 +2958,8 @@ async function runBot(
     sessionProjections,
     sessionQuery,
     commands,
+    fileUploads,
+    apiRoot: (config.apiRoot ?? 'https://api.telegram.org').replace(/\/+$/, ''),
     adminUserId,
     allowedUserIds: [...allowedUserIds],
     logger,
@@ -2469,6 +2975,8 @@ async function runBot(
     balanceCache: { at: 0 },
     lowBalanceWarnedAt: new Map(),
     answerQueues: new Map(),
+    eventQueues: new Map(),
+    pendingDeliverables: new Set(),
     rich: config.rich !== false,
     lowBalanceUsd: config.lowBalanceUsd ?? 1,
   }
@@ -2476,8 +2984,16 @@ async function runBot(
 
   const disposers: Array<() => void> = []
   disposers.push(ctx.on('session/event', (session, event) => {
-    void handleSessionEvent(runtime, session, event).catch((error: unknown) => {
+    // Keep per-Session event handling ordered: the final text must be sent
+    // before the presented files from the same turn, and turn/end must not
+    // overtake an earlier assistant message.
+    const previous = runtime.eventQueues.get(session.id) ?? Promise.resolve()
+    const next = previous.then(() => handleSessionEvent(runtime, session, event)).catch((error: unknown) => {
       logger.error('event-failed', messageOf(error), { sessionId: session.id, event: event.type })
+    })
+    runtime.eventQueues.set(session.id, next)
+    void next.finally(() => {
+      if (runtime.eventQueues.get(session.id) === next) runtime.eventQueues.delete(session.id)
     })
   }))
   // Answerers run as a waterfall, and the Web bridge is registered earlier.
@@ -2627,6 +3143,7 @@ async function runBot(
     await editOrReply(grammyCtx, result.view.text, result.view.keyboard)
     if (result.openedSessionId !== undefined) {
       await catchUpLastAnswer(runtime, chatId, result.openedSessionId)
+      await catchUpDeliverables(runtime, chatId, result.openedSessionId)
     }
   })
 
@@ -2670,6 +3187,7 @@ async function runBot(
     // A pending prompt is sent by activateSession immediately; replaying the
     // previous answer first would interleave with the new turn's progress.
     if (pending === undefined) await catchUpLastAnswer(runtime, chatId, session.sessionId)
+    if (pending === undefined) await catchUpDeliverables(runtime, chatId, session.sessionId)
   })
 
   bot.callbackQuery('new', async grammyCtx => {
@@ -2983,55 +3501,161 @@ async function runBot(
       await grammyCtx.reply(t(locale, 'approvalTextOnly')).catch(() => undefined)
       return
     }
-    const binding = store.get(chatId)
-    const workspace = binding?.activeWorkspaceId === undefined ? undefined : workspaces.get(binding.activeWorkspaceId)
-    if (workspace === undefined) {
-      await sendWorkspaceView(grammyCtx, workspaces.list(), store, locale)
+    await routePrompt(runtime, chatId, userId, locale, { text, messageId })
+  })
+
+  interface MediaGroup {
+    readonly files: PendingFile[]
+    text: string
+    readonly messageId: number
+    readonly userId: number
+    readonly locale: Locale
+    timer?: ReturnType<typeof setTimeout>
+  }
+  const mediaGroups = new Map<string, MediaGroup>()
+
+  const onMedia = async (grammyCtx: Context, file: PendingFile): Promise<void> => {
+    const chatId = grammyCtx.chat?.id
+    const userId = grammyCtx.from?.id
+    if (chatId === undefined || userId === undefined) return
+    const locale = localeOf(grammyCtx.from?.language_code)
+    const message = grammyCtx.message
+    if (message === undefined) return
+    const questionToken = runtime.pendingQuestionChats.get(chatId)
+    if (questionToken !== undefined && runtime.pendingQuestions.has(questionToken)) {
+      await grammyCtx.reply(t(locale, 'questionTextOnly')).catch(() => undefined)
       return
     }
-    const archived = new Set(workspaces.archivedSessionIds)
-    if (
-      binding?.activeSessionId !== undefined
-      && workspace.sessionIds.includes(binding.activeSessionId)
-      && !archived.has(binding.activeSessionId)
-    ) {
-      await submitPrompt(runtime, chatId, binding.activeSessionId, { text, messageId }, locale)
+    if (runtime.pendingApprovalChats.has(chatId)) {
+      await grammyCtx.reply(t(locale, 'approvalTextOnly')).catch(() => undefined)
       return
     }
-    const sessionsForWorkspace = await listSessions(runtime, workspace)
-    const visibleForWorkspace = visibleSessions(sessionsForWorkspace)
-    if (visibleForWorkspace.length === 0) {
-      try {
-        const view = await createSessionForWorkspace(runtime, chatId, userId, workspace, locale, { text, messageId })
-        await grammyCtx.reply(view.text, { reply_markup: view.keyboard })
-        logger.info('session-created', 'created a Session for the workspace', {
-          chatId,
-          workspaceId: workspace.id,
-        })
-      } catch (error: unknown) {
-        logger.error('session-create-failed', messageOf(error), { chatId, workspaceId: workspace.id })
-        await grammyCtx.reply(`⚠️ ${t(locale, 'createFailed')} ${errorText(locale, error)}`)
-      }
+    const raw = message as unknown as {
+      readonly media_group_id?: string
+      readonly caption?: string
+      readonly message_id: number
+    }
+    const caption = raw.caption ?? ''
+    const groupId = raw.media_group_id
+    if (groupId === undefined) {
+      await routePrompt(runtime, chatId, userId, locale, {
+        text: caption,
+        messageId: raw.message_id,
+        files: [file],
+      })
       return
     }
-    if (visibleForWorkspace.length === 1) {
-      const only = visibleForWorkspace[0]!
-      const view = await activateSession(
-        runtime,
-        chatId,
+    const key = `${chatId}:${groupId}`
+    let group = mediaGroups.get(key)
+    if (group === undefined) {
+      group = {
+        files: [],
+        text: caption,
+        messageId: raw.message_id,
         userId,
-        workspace,
-        only.sessionId,
-        sessionTitle(only, locale),
         locale,
-        { text, messageId },
-      )
-      await grammyCtx.reply(view.text, { reply_markup: view.keyboard })
-      return
+      }
+      mediaGroups.set(key, group)
+    } else if (group.text.length === 0 && caption.length > 0) {
+      group.text = caption
     }
-    runtime.pendingPrompt.set(chatId, { text, messageId })
-    const view = buildSessionsView(workspace, sessionsForWorkspace, locale, binding?.activeSessionId)
-    await grammyCtx.reply(`${view.text}\n\n${t(locale, 'pendingText')}`, { reply_markup: view.keyboard })
+    group.files.push(file)
+    if (group.timer !== undefined) clearTimeout(group.timer)
+    group.timer = setTimeout(() => {
+      mediaGroups.delete(key)
+      const question = runtime.pendingQuestionChats.get(chatId)
+      if (question !== undefined && runtime.pendingQuestions.has(question)) return
+      if (runtime.pendingApprovalChats.has(chatId)) return
+      void routePrompt(runtime, chatId, group.userId, group.locale, {
+        text: group.text,
+        messageId: group.messageId,
+        files: group.files,
+      }).catch((error: unknown) => {
+        logger.error('media-prompt-failed', messageOf(error), { chatId, files: group.files.length })
+      })
+    }, 500)
+  }
+
+  bot.on('message:document', async grammyCtx => {
+    const message = grammyCtx.message
+    const document = message.document
+    const name = safeFileName(document.file_name, `document-${message.message_id}`)
+    const mediaType = imageMediaTypeOf(document.file_name, document.mime_type)
+    await onMedia(grammyCtx, {
+      fileId: document.file_id,
+      name,
+      kind: mediaType === undefined ? 'file' : 'image',
+      ...(mediaType === undefined ? {} : { mediaType }),
+      ...(document.file_size === undefined ? {} : { size: document.file_size }),
+    })
+  })
+
+  bot.on('message:photo', async grammyCtx => {
+    const message = grammyCtx.message
+    const largest = message.photo[message.photo.length - 1]
+    if (largest === undefined) return
+    await onMedia(grammyCtx, {
+      fileId: largest.file_id,
+      name: `photo-${message.message_id}.jpg`,
+      kind: 'image',
+      mediaType: 'image/jpeg',
+      ...(largest.file_size === undefined ? {} : { size: largest.file_size }),
+    })
+  })
+
+  bot.on('message:audio', async grammyCtx => {
+    const message = grammyCtx.message
+    const audio = message.audio
+    await onMedia(grammyCtx, {
+      fileId: audio.file_id,
+      name: safeFileName(audio.file_name, `audio-${message.message_id}`),
+      kind: 'file',
+      ...(audio.file_size === undefined ? {} : { size: audio.file_size }),
+    })
+  })
+
+  bot.on('message:voice', async grammyCtx => {
+    const message = grammyCtx.message
+    const voice = message.voice
+    await onMedia(grammyCtx, {
+      fileId: voice.file_id,
+      name: `voice-${message.message_id}.ogg`,
+      kind: 'file',
+      ...(voice.file_size === undefined ? {} : { size: voice.file_size }),
+    })
+  })
+
+  bot.on('message:video', async grammyCtx => {
+    const message = grammyCtx.message
+    const video = message.video
+    await onMedia(grammyCtx, {
+      fileId: video.file_id,
+      name: safeFileName(video.file_name, `video-${message.message_id}.mp4`),
+      kind: 'file',
+      ...(video.file_size === undefined ? {} : { size: video.file_size }),
+    })
+  })
+
+  bot.on('message:video_note', async grammyCtx => {
+    const message = grammyCtx.message
+    const videoNote = message.video_note
+    await onMedia(grammyCtx, {
+      fileId: videoNote.file_id,
+      name: `video-note-${message.message_id}.mp4`,
+      kind: 'file',
+      ...(videoNote.file_size === undefined ? {} : { size: videoNote.file_size }),
+    })
+  })
+
+  bot.on('message:animation', async grammyCtx => {
+    const message = grammyCtx.message
+    const animation = message.animation
+    await onMedia(grammyCtx, {
+      fileId: animation.file_id,
+      name: safeFileName(animation.file_name, `animation-${message.message_id}.mp4`),
+      kind: 'file',
+      ...(animation.file_size === undefined ? {} : { size: animation.file_size }),
+    })
   })
 
   bot.catch((error) => {

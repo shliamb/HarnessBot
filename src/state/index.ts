@@ -50,6 +50,38 @@ export const DeliverySchema = z.object({
   at: z.number().int().nonnegative(),
 })
 
+/**
+ * Delivery progress for files the agent declared with `present`.
+ *
+ * `seq` is the last fully delivered `deliverables/presented` event. While an
+ * event is being sent, `pendingSeq` names it and `pendingFiles` records the
+ * file indexes already sent, so a partial failure retries only the remaining
+ * files instead of duplicating the delivered ones.
+ */
+export interface DeliverableRecord {
+  readonly chatId: string
+  readonly sessionId: string
+  readonly seq: number
+  readonly pendingSeq?: number
+  readonly pendingFiles?: readonly number[]
+  readonly at: number
+}
+
+export const DeliverableSchema = z.object({
+  chatId: z.string().min(1),
+  sessionId: z.string().min(1),
+  seq: z.number().int().nonnegative(),
+  pendingSeq: z.number().int().nonnegative().optional(),
+  pendingFiles: z.array(z.number().int().nonnegative()).optional(),
+  at: z.number().int().nonnegative(),
+})
+
+export interface DeliverableProgress {
+  readonly seq: number
+  readonly pendingSeq?: number
+  readonly pendingFiles?: readonly number[]
+}
+
 const DELIVERY_LIMIT = 500
 
 function deliveryKey(chatId: string | number, sessionId: string): string {
@@ -90,9 +122,11 @@ function messageOf(error: unknown): string {
 export class BindingStore {
   private readonly memory = new Map<string, ChatBinding>()
   private readonly delivery = new Map<string, DeliveryRecord>()
+  private readonly deliverables = new Map<string, DeliverableRecord>()
   private domain: DomainHandle | undefined
   private table: KvTable<ChatBinding> | undefined
   private deliveryTable: KvTable<DeliveryRecord> | undefined
+  private deliverablesTable: KvTable<DeliverableRecord> | undefined
 
   private constructor(private readonly logger: Logger) {}
 
@@ -112,17 +146,22 @@ export class BindingStore {
           tables: {
             chats: { valueSchema: ChatBindingSchema },
             delivered: { valueSchema: DeliverySchema },
+            deliverables: { valueSchema: DeliverableSchema },
           },
         })
         store.domain = domain
         store.table = domain.table<ChatBinding>('chats')
         store.deliveryTable = domain.table<DeliveryRecord>('delivered')
+        store.deliverablesTable = domain.table<DeliverableRecord>('deliverables')
         for (const [key, value] of store.table.entries()) store.memory.set(key, value)
         for (const [key, value] of store.deliveryTable.entries()) store.delivery.set(key, value)
+        for (const [key, value] of store.deliverablesTable.entries()) store.deliverables.set(key, value)
         store.pruneDeliveries()
+        store.pruneDeliverables()
         logger.info('state-ready', 'chat bindings loaded', {
           count: store.memory.size,
           delivered: store.delivery.size,
+          deliverables: store.deliverables.size,
         })
         return store
       } catch (error: unknown) {
@@ -186,6 +225,36 @@ export class BindingStore {
     }
   }
 
+  /** Delivery progress for files presented by the agent in this chat/session. */
+  deliverableRecord(chatId: number | string, sessionId: string): DeliverableRecord | undefined {
+    return this.deliverables.get(deliveryKey(chatId, sessionId))
+  }
+
+  /** Persist the current presented-file delivery progress. */
+  async setDeliverableProgress(
+    chatId: number | string,
+    sessionId: string,
+    progress: DeliverableProgress,
+  ): Promise<void> {
+    const key = deliveryKey(chatId, sessionId)
+    const record: DeliverableRecord = {
+      chatId: String(chatId),
+      sessionId,
+      seq: progress.seq,
+      ...(progress.pendingSeq === undefined ? {} : { pendingSeq: progress.pendingSeq }),
+      ...(progress.pendingFiles === undefined ? {} : { pendingFiles: [...progress.pendingFiles] }),
+      at: Date.now(),
+    }
+    this.deliverables.set(key, record)
+    this.pruneDeliverables()
+    if (this.deliverablesTable === undefined) return
+    try {
+      await this.deliverablesTable.put(key, record)
+    } catch (error: unknown) {
+      this.logger.error('state-write-failed', messageOf(error), { chatId: record.chatId, table: 'deliverables' })
+    }
+  }
+
   private pruneDeliveries(): void {
     if (this.delivery.size <= DELIVERY_LIMIT) return
     const oldest = [...this.delivery.entries()]
@@ -200,11 +269,26 @@ export class BindingStore {
     }
   }
 
+  private pruneDeliverables(): void {
+    if (this.deliverables.size <= DELIVERY_LIMIT) return
+    const oldest = [...this.deliverables.entries()]
+      .sort((left, right) => left[1].at - right[1].at)
+      .slice(0, this.deliverables.size - DELIVERY_LIMIT)
+    for (const [key] of oldest) {
+      this.deliverables.delete(key)
+      if (this.deliverablesTable === undefined) continue
+      void this.deliverablesTable.delete(key).catch((error: unknown) => {
+        this.logger.warn('state-prune-failed', messageOf(error), { table: 'deliverables' })
+      })
+    }
+  }
+
   async close(): Promise<void> {
     const domain = this.domain
     this.domain = undefined
     this.table = undefined
     this.deliveryTable = undefined
+    this.deliverablesTable = undefined
     if (domain !== undefined) await domain.close()
   }
 }
